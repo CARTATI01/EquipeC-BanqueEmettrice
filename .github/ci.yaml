@@ -1,0 +1,47 @@
+name: CI - Equipe C (Banque emettrice)
+
+on:
+  push:
+    branches: [main, 'feature/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Les permissions du workflow appelant limitent celles des workflows appeles :
+# packages: write est necessaire pour que docker-publish.yml puisse publier sur GHCR.
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  maven:
+    name: Maven CI
+    uses: CARTATI01/Template-contract/.github/workflows/maven-ci.yml@main
+
+  docker:
+    name: Docker - ${{ matrix.service }}
+    needs: maven
+    strategy:
+      fail-fast: false
+      matrix:
+        # A ADAPTER : noms des dossiers des microservices de l'equipe C
+        service:
+          - issuer-service
+          - card-service
+    uses: CARTATI01/Template-contract/.github/workflows/docker-publish.yml@main
+    with:
+      service: ${{ matrix.service }}
+
+  build-and-test:
+    name: Build and Test
+    needs: [maven, docker]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validation globale
+        run: |
+          if [ "${{ needs.maven.result }}" != "success" ] || [ "${{ needs.docker.result }}" != "success" ]; then
+            echo "Pipeline en echec"
+            exit 1
+          fi
+          echo "Pipeline valide"
