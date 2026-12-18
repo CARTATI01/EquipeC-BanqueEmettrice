@@ -1,0 +1,2702 @@
+openapi: 3.1.0
+info:
+  title: Equipe C Internal API
+  description: Contrat OpenAPI des API internes de l'équipe C.
+  version: 1.0.0
+servers:
+  - url: http://localhost:8080
+    description: Environnement local
+paths: {}
+# CARTATI - contrat interne C ; 0.2.0-draft
+openapi: 3.0.3
+info:
+  title: CARTATI - Equipe C - Contrat interne
+  version: 0.2.0-draft
+  description: 'Contrat API First interne de C (banque émettrice), version 0.2.0-draft : APIs porteur, agent, administration
+    habilitée et échanges internes issuer-core-service / reconciliation-service. Projet pédagogique, données entièrement
+    fictives. Montants entiers en centimes, BigDecimal en Java, dates UTC. Les huit APIs B-C sont définies séparément
+    dans le contrat d’intégration partagé avec B. Les APIs du socle ne sont pas redéfinies. Les droits proposés restent
+    à valider.'
+servers:
+- url: http://localhost:8085
+  description: Gateway locale Docker du socle (port hôte utilisé lors des tests). Routage C à configurer.
+- url: http://localhost:8080
+  description: Gateway locale Maven (si lancée sur ce port).
+security:
+- bearerAuth: []
+tags:
+- name: Comptes
+- name: Cartes
+- name: Prépayées
+- name: Plafonds
+- name: Historique
+- name: Réconciliation
+- name: Intégration interne
+- name: Identité proposée
+paths:
+  /api/accounts:
+    post:
+      tags:
+      - Comptes
+      summary: Ouvrir un compte
+      description: 'Accès : AGENT. Client existant, solde initial nul.'
+      operationId: post_api_accounts
+      parameters:
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '201':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenAccount'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+    get:
+      tags:
+      - Comptes
+      summary: Comptes du client
+      description: 'Accès : AGENT.'
+      operationId: get_api_accounts
+      parameters:
+      - name: clientId
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Account'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/accounts/me:
+    get:
+      tags:
+      - Comptes
+      summary: Mes comptes
+      description: 'Accès : CLIENT propriétaire.'
+      operationId: get_api_accounts_me
+      parameters: []
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Account'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/accounts/{id}:
+    get:
+      tags:
+      - Comptes
+      summary: Détails du compte
+      description: 'Accès : AGENT autorisé ou CLIENT propriétaire.'
+      operationId: get_api_accounts__id_
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/accounts/{id}/balance:
+    get:
+      tags:
+      - Comptes
+      summary: Solde
+      description: 'Accès : AGENT autorisé ou CLIENT propriétaire.'
+      operationId: get_api_accounts__id__balance
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Balance'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/accounts/{id}/operations:
+    get:
+      tags:
+      - Comptes
+      summary: Historique
+      description: 'Accès : AGENT autorisé ou CLIENT propriétaire.'
+      operationId: get_api_accounts__id__operations
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+      - name: size
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 20
+          maximum: 100
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationPage'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/accounts/{id}/deposits:
+    post:
+      tags:
+      - Comptes
+      summary: Dépôt simulé
+      description: 'Accès : AGENT. Idempotence par operationId.
+
+
+        Opération simulée, sans connexion à un système bancaire réel.'
+      operationId: post_api_accounts__id__deposits
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '201':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MoneyOperation'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/accounts/{id}/closure:
+    post:
+      tags:
+      - Comptes
+      summary: Clôturer
+      description: 'Accès : AGENT. Solde nul, aucune réservation ni opération en cours. Conserver historique; traiter
+        les remboursements tardifs selon règle à valider.
+
+
+        Opération simulée, sans connexion à un système bancaire réel.'
+      operationId: post_api_accounts__id__closure
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Closure'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards/classic:
+    post:
+      tags:
+      - Cartes
+      summary: Créer carte classic
+      description: 'Accès : AGENT.
+
+
+        Émission de données fictives uniquement sur compte actif et titulaire existant. Initialisation des plafonds
+        selon politique de la banque; numéro conforme à Luhn, expiration et CVV gérés chez C. Les API ordinaires ne
+        retournent que la carte masquée. Le canal sécurisé de mise à disposition au porteur de ses données fictives
+        nécessaires au paiement reste à convenir.'
+      operationId: post_api_cards_classic
+      parameters:
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '201':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Card'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClassicIssue'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards/prepaid:
+    post:
+      tags:
+      - Cartes
+      summary: Créer carte prepaid
+      description: 'Accès : AGENT.
+
+
+        Pas de compte bancaire associé : provision propre créée à zéro. Le niveau VERIFIED doit être établi à partir
+        de la vérification côté serveur, et non accepté sur la seule déclaration du demandeur. Plafonds par niveau
+        d’identification.'
+      operationId: post_api_cards_prepaid
+      parameters:
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '201':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Card'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrepaidIssue'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards/virtual:
+    post:
+      tags:
+      - Cartes
+      summary: Créer carte virtual
+      description: 'Accès : CLIENT propriétaire.
+
+
+        Compte actif appartenant au client ; création temporaire, usage unique ou durée limitée, montant maximal et
+        commerçant facultatif. Expiration future et fenêtre maximale selon politique. Un remboursement d’un paiement
+        capturé reste lié à la source d’origine même si la carte a expiré.'
+      operationId: post_api_cards_virtual
+      parameters:
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '201':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Card'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VirtualIssue'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards/me:
+    get:
+      tags:
+      - Cartes
+      summary: Mes cartes
+      description: 'Accès : CLIENT propriétaire.'
+      operationId: get_api_cards_me
+      parameters: []
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Card'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards:
+    get:
+      tags:
+      - Cartes
+      summary: Cartes du client
+      description: 'Accès : AGENT.'
+      operationId: get_api_cards
+      parameters:
+      - name: clientId
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Card'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards/{id}:
+    get:
+      tags:
+      - Cartes
+      summary: Détails carte
+      description: 'Accès : AGENT autorisé ou CLIENT propriétaire.'
+      operationId: get_api_cards__id_
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Card'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards/{id}/block:
+    post:
+      tags:
+      - Cartes
+      summary: Opposition
+      description: 'Accès : AGENT autorisé ou CLIENT propriétaire.
+
+
+        Opposition : les nouvelles autorisations sont refusées. Les opérations historiques et remboursements éligibles
+        restent traçables. Déblocage non prévu par cette version.'
+      operationId: post_api_cards__id__block
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Card'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards/{id}/recharges:
+    post:
+      tags:
+      - Prépayées
+      summary: Recharger
+      description: 'Accès : AGENT. Carte prépayée active uniquement; idempotence.
+
+
+        Provision à jour atomiquement; ne pas autoriser une recharge au-delà de la politique du niveau d’identification.
+        Même operationId : pas de double crédit.'
+      operationId: post_api_cards__id__recharges
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '201':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MoneyOperation'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards/{id}/prepaid-balance:
+    get:
+      tags:
+      - Prépayées
+      summary: Provision prépayée
+      description: 'Accès : AGENT autorisé ou CLIENT propriétaire.'
+      operationId: get_api_cards__id__prepaid_balance
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrepaidBalance'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards/{id}/closure:
+    post:
+      tags:
+      - Prépayées
+      summary: Clôturer et restituer la provision
+      description: 'Accès : AGENT. Aucune réservation active; restitution simulée atomique et unique.
+
+
+        Carte prépayée seulement : clôture et restitution simulée atomiques, aucun autre mouvement après clôture sans
+        procédure d’anomalie validée. Si solde nul, aucune écriture de restitution nécessaire.'
+      operationId: post_api_cards__id__closure
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClosureReceipt'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Closure'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards/{id}/limits:
+    get:
+      tags:
+      - Plafonds
+      summary: Consulter plafonds
+      description: 'Accès : AGENT autorisé ou CLIENT propriétaire.'
+      operationId: get_api_cards__id__limits
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LimitUsage'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+    put:
+      tags:
+      - Plafonds
+      summary: Modifier plafonds
+      description: 'Accès proposé : AGENT autorisé. Le client consulte ses plafonds mais ne les modifie pas tant que
+        cette permission n’est pas validée. Respecter les maxima de la politique applicable au produit et au niveau
+        d’identification. Journaliser acteur, motif, ancienne/nouvelle valeur et date, sans données sensibles. Inclure
+        les réservations actives dans la consommation; recontrôler les modifications concurrentes. Une autorisation
+        déjà accordée ne devient pas rétroactivement invalide.'
+      operationId: put_api_cards__id__limits
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LimitUsage'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Limits'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/transactions/me:
+    get:
+      tags:
+      - Historique
+      summary: Mes transactions
+      description: 'Accès : CLIENT propriétaire.'
+      operationId: get_api_transactions_me
+      parameters: []
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Transaction'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards/{id}/operations:
+    get:
+      tags:
+      - Historique
+      summary: Opérations carte
+      description: 'Accès : AGENT autorisé ou CLIENT propriétaire.'
+      operationId: get_api_cards__id__operations
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+      - name: size
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          default: 20
+          maximum: 100
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationPage'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/reconciliation/batches:
+    post:
+      tags:
+      - Réconciliation
+      summary: Lancer réconciliation
+      description: 'Accès : ADMIN autorisé.
+
+
+        Déclenchement manuel réservé aux administrateurs habilités, en complément du batch automatique de fin de journée
+        prévu. Un fichier validé peut être retraité dans une nouvelle exécution explicite, sans dupliquer les effets;
+        une répétition de la même clé renvoie le même batchId. Aucune correction de solde automatique.'
+      operationId: post_api_reconciliation_batches
+      parameters:
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '202':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Batch'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchRequest'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/reconciliation/batches/{id}:
+    get:
+      tags:
+      - Réconciliation
+      summary: État du batch
+      description: 'Accès : ADMIN autorisé.'
+      operationId: get_api_reconciliation_batches__id_
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Batch'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/reconciliation/batches/{id}/discrepancies:
+    get:
+      tags:
+      - Réconciliation
+      summary: Écarts détectés
+      description: 'Accès : ADMIN autorisé.'
+      operationId: get_api_reconciliation_batches__id__discrepancies
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Discrepancy'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/reconciliation/batches/{id}/report:
+    get:
+      tags:
+      - Réconciliation
+      summary: Rapport
+      description: 'Accès : ADMIN autorisé.'
+      operationId: get_api_reconciliation_batches__id__report
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Report'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/reconciliation/discrepancies/{id}/resolution:
+    post:
+      tags:
+      - Réconciliation
+      summary: Documenter résolution
+      description: 'Accès : ADMIN autorisé. Après vérification; aucune modification directe du solde.
+
+
+        Tracer l’acteur, l’horodatage et le commentaire. La route documente une résolution après vérification et n’autorise
+        pas de modification du ledger.'
+      operationId: post_api_reconciliation_discrepancies__id__resolution
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Discrepancy'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Resolution'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/internal/ledger:
+    get:
+      tags:
+      - Intégration interne
+      summary: Mouvements pour réconciliation
+      description: 'Accès : reconciliation-service authentifié uniquement. Retourne les écritures définitives CAPTURE
+        et REFUND de la journée métier, sans dépôt, recharge, réservation ou restitution à la clôture. Les clés d’opération
+        correspondent aux références de compensation. Les écritures ne sont jamais modifiées via cette API. Période
+        bornée et instant de référence du rapprochement à convenir.'
+      operationId: get_api_internal_ledger
+      parameters:
+      - name: businessDate
+        in: query
+        required: true
+        schema:
+          type: string
+          format: date
+        description: Journée métier du fichier à rapprocher; convention de fuseau et clôture commune à approuver.
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Traceparent'
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ReconciliationLedgerEntry'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+      security:
+      - reconciliationServiceAuth: []
+  /api/clients/{id}/identity:
+    get:
+      tags:
+      - Identité proposée
+      summary: Consulter vérification
+      description: 'Accès : AGENT.'
+      operationId: get_api_clients__id__identity
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Identity'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+    put:
+      tags:
+      - Identité proposée
+      summary: Vérification simulée
+      description: 'Accès : AGENT.'
+      operationId: put_api_clients__id__identity
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      responses:
+        '200':
+          description: Succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Identity'
+        '400':
+          description: Requête invalide
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentification requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Accès interdit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Ressource absente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Conflit métier ou idempotence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IdentityRequest'
+      x-source-contract: Equipe C - proposition interne 0.2.0
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT utilisateur validé; droits et propriété des ressources contrôlés côté serveur. Identité non
+        déduite d’un en-tête X-User-Id fourni par le client.
+    reconciliationServiceAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Identité de service reconciliation-service exclusivement pour les lectures internes du ledger.
+        Mécanisme interservices à valider.
+  schemas:
+    Error:
+      type: object
+      required:
+      - code
+      - message
+      - timestamp
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+      example:
+        code: ACCOUNT_NOT_FOUND
+        message: Compte inexistant
+        timestamp: '2026-12-15T12:00:00Z'
+    Account:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+        clientId:
+          type: string
+          minLength: 1
+        accountNumber:
+          type: string
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: MAD
+        balance:
+          type: integer
+          format: int64
+          minimum: 0
+        reservedAmount:
+          type: integer
+          format: int64
+          minimum: 0
+        availableBalance:
+          type: integer
+          format: int64
+          minimum: 0
+        status:
+          type: string
+          enum:
+          - ACTIVE
+          - BLOCKED
+          - CLOSED
+        createdAt:
+          type: string
+          format: date-time
+      required:
+      - id
+      - clientId
+      - accountNumber
+      - currency
+      - balance
+      - reservedAmount
+      - availableBalance
+      - status
+      - createdAt
+    OpenAccount:
+      type: object
+      properties:
+        clientId:
+          type: string
+          minLength: 1
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: MAD
+      required:
+      - clientId
+      - currency
+      example:
+        clientId: CLIENT001
+        currency: MAD
+    Balance:
+      type: object
+      properties:
+        accountId:
+          type: string
+          minLength: 1
+        balance:
+          type: integer
+          format: int64
+          minimum: 0
+        reservedAmount:
+          type: integer
+          format: int64
+          minimum: 0
+        availableBalance:
+          type: integer
+          format: int64
+          minimum: 0
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: MAD
+      required:
+      - accountId
+      - balance
+      - reservedAmount
+      - availableBalance
+      - currency
+    MoneyOperation:
+      type: object
+      properties:
+        operationId:
+          type: string
+          minLength: 1
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: MAD
+      required:
+      - operationId
+      - amount
+      - currency
+    Operation:
+      type: object
+      properties:
+        operationId:
+          type: string
+          minLength: 1
+        type:
+          type: string
+          enum:
+          - DEPOSIT
+          - RECHARGE
+          - CAPTURE
+          - REFUND
+          - CLOSURE
+        direction:
+          type: string
+          enum:
+          - CREDIT
+          - DEBIT
+        amount:
+          type: integer
+          format: int64
+          minimum: 0
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: MAD
+        createdAt:
+          type: string
+          format: date-time
+        transactionId:
+          type: string
+          minLength: 1
+        accountId:
+          type: string
+          minLength: 1
+          description: Absent pour une provision prépayée indépendante.
+        fundingSourceId:
+          type: string
+          description: Source interne (compte ou provision).
+        cardId:
+          type: string
+          description: Carte concernée, si applicable.
+      required:
+      - operationId
+      - type
+      - direction
+      - amount
+      - currency
+      - createdAt
+    OperationPage:
+      type: object
+      properties:
+        page:
+          type: integer
+          minimum: 0
+        size:
+          type: integer
+          minimum: 1
+          maximum: 100
+        totalElements:
+          type: integer
+          minimum: 0
+        content:
+          type: array
+          items:
+            $ref: '#/components/schemas/Operation'
+      required:
+      - page
+      - size
+      - totalElements
+      - content
+    Closure:
+      type: object
+      properties:
+        reason:
+          type: string
+      required:
+      - reason
+    Card:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+        holderId:
+          type: string
+          minLength: 1
+        maskedPan:
+          type: string
+          description: Affichage masqué uniquement; aucun numéro complet ou CVV retourné.
+          example: '************1111'
+        type:
+          type: string
+          enum:
+          - CLASSIC
+          - PREPAID
+          - VIRTUAL
+        status:
+          type: string
+          enum:
+          - ACTIVE
+          - BLOCKED
+          - EXPIRED
+          - USED
+          - CLOSED
+        expirationDate:
+          type: string
+          format: date
+          description: Date civile d’expiration (YYYY-MM-DD), convention de fin de validité à confirmer.
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: MAD
+        cardReference:
+          type: string
+          description: Référence opaque si nécessaire, distincte du numéro de carte; exposition autorisée à confirmer.
+        accountId:
+          type: string
+          description: Compte source pour une classique ou virtuelle; absent pour prépayée.
+        identificationLevel:
+          type: string
+          enum:
+          - ANONYMOUS
+          - VERIFIED
+          description: Prépayée uniquement.
+        expiresAt:
+          type: string
+          format: date-time
+          description: Virtuelle uniquement.
+        maxAmount:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Virtuelle uniquement; plafond de consommation cumulé proposé.
+        singleUse:
+          type: boolean
+          description: Virtuelle uniquement.
+        allowedMerchantId:
+          type: string
+          description: Restriction facultative de carte virtuelle.
+      required:
+      - id
+      - holderId
+      - maskedPan
+      - type
+      - status
+      - expirationDate
+      - currency
+    ClassicIssue:
+      type: object
+      properties:
+        accountId:
+          type: string
+          minLength: 1
+      required:
+      - accountId
+    PrepaidIssue:
+      type: object
+      properties:
+        clientId:
+          type: string
+          minLength: 1
+        identificationLevel:
+          type: string
+          enum:
+          - ANONYMOUS
+          - VERIFIED
+      required:
+      - clientId
+      - identificationLevel
+    VirtualIssue:
+      type: object
+      properties:
+        accountId:
+          type: string
+          minLength: 1
+        maxAmount:
+          type: integer
+          format: int64
+          minimum: 1
+        singleUse:
+          type: boolean
+        expiresAt:
+          type: string
+          format: date-time
+        allowedMerchantId:
+          type: string
+      required:
+      - accountId
+      - maxAmount
+      - singleUse
+      - expiresAt
+    Limits:
+      type: object
+      properties:
+        dailyLimit:
+          type: integer
+          format: int64
+          minimum: 0
+        monthlyLimit:
+          type: integer
+          format: int64
+          minimum: 0
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Motif de modification pour l’audit.
+      required:
+      - dailyLimit
+      - monthlyLimit
+      - reason
+    LimitUsage:
+      type: object
+      properties:
+        dailyLimit:
+          type: integer
+          format: int64
+          minimum: 0
+        monthlyLimit:
+          type: integer
+          format: int64
+          minimum: 0
+        dailyUsed:
+          type: integer
+          format: int64
+          minimum: 0
+        monthlyUsed:
+          type: integer
+          format: int64
+          minimum: 0
+      required:
+      - dailyLimit
+      - monthlyLimit
+      - dailyUsed
+      - monthlyUsed
+    Transaction:
+      type: object
+      required:
+      - transactionId
+      - amount
+      - currency
+      - status
+      - refundedAmount
+      - createdAt
+      properties:
+        transactionId:
+          type: string
+        amount:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Montant en centimes
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+        status:
+          type: string
+          enum:
+          - EN_ATTENTE
+          - AUTORISEE
+          - REFUSEE
+          - ANNULEE
+          - CAPTUREE
+          - REMBOURSEE
+        refundedAmount:
+          type: integer
+          format: int64
+          minimum: 0
+        createdAt:
+          type: string
+          format: date-time
+    BatchRequest:
+      type: object
+      properties:
+        fileId:
+          type: string
+          minLength: 1
+      required:
+      - fileId
+    Batch:
+      type: object
+      properties:
+        batchId:
+          type: string
+          minLength: 1
+        fileId:
+          type: string
+          minLength: 1
+        status:
+          type: string
+          enum:
+          - PENDING
+          - RUNNING
+          - COMPLETED
+          - FAILED
+      required:
+      - batchId
+      - fileId
+      - status
+    Discrepancy:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+        operationId:
+          type: string
+          minLength: 1
+        type:
+          type: string
+          enum:
+          - MISSING_IN_ISSUER
+          - MISSING_IN_CLEARING
+          - AMOUNT_MISMATCH
+          - DUPLICATE
+          - STATUS_MISMATCH
+          - CURRENCY_MISMATCH
+          - OPERATION_TYPE_MISMATCH
+          - TRANSACTION_MISMATCH
+        expectedAmount:
+          type: integer
+          format: int64
+          minimum: 0
+        actualAmount:
+          type: integer
+          format: int64
+          minimum: 0
+        status:
+          type: string
+          enum:
+          - DETECTED
+          - UNDER_REVIEW
+          - CORRECTED
+          - RESOLVED
+        transactionId:
+          type: string
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+        difference:
+          type: integer
+          format: int64
+          description: Actual - Expected lorsque les deux montants sont connus.
+      required:
+      - id
+      - operationId
+      - type
+      - status
+    Resolution:
+      type: object
+      properties:
+        comment:
+          type: string
+      required:
+      - comment
+    Report:
+      type: object
+      properties:
+        batchId:
+          type: string
+          minLength: 1
+        totalExpected:
+          type: integer
+          format: int64
+          description: 'Net en centimes : captures moins remboursements; la valeur peut être négative.'
+        totalActual:
+          type: integer
+          format: int64
+          description: 'Net en centimes : captures moins remboursements; la valeur peut être négative.'
+        matchedCount:
+          type: integer
+          minimum: 0
+        discrepancyCount:
+          type: integer
+          minimum: 0
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: MAD
+        capturedExpected:
+          type: integer
+          format: int64
+          minimum: 0
+        refundedExpected:
+          type: integer
+          format: int64
+          minimum: 0
+        capturedActual:
+          type: integer
+          format: int64
+          minimum: 0
+        refundedActual:
+          type: integer
+          format: int64
+          minimum: 0
+        totalDifference:
+          type: integer
+          format: int64
+          description: totalActual - totalExpected (C - B).
+      required:
+      - batchId
+      - totalExpected
+      - totalActual
+      - matchedCount
+      - discrepancyCount
+      - currency
+      - capturedExpected
+      - refundedExpected
+      - capturedActual
+      - refundedActual
+      - totalDifference
+      description: Expected = B (compensation), Actual = C (ledger), même date métier et devise. Comparaison par opération,
+        type, transactionId, montant et devise. Les totaux nets ne remplacent pas la comparaison ligne à ligne.
+    IdentityRequest:
+      type: object
+      properties:
+        status:
+          type: string
+          enum:
+          - VERIFIED
+          - REJECTED
+      required:
+      - status
+    Identity:
+      type: object
+      properties:
+        clientId:
+          type: string
+          minLength: 1
+        status:
+          type: string
+          enum:
+          - UNVERIFIED
+          - VERIFIED
+          - REJECTED
+      required:
+      - clientId
+      - status
+    PrepaidBalance:
+      type: object
+      properties:
+        balance:
+          type: integer
+          format: int64
+          minimum: 0
+        reservedAmount:
+          type: integer
+          format: int64
+          minimum: 0
+        availableBalance:
+          type: integer
+          format: int64
+          minimum: 0
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: MAD
+        cardId:
+          type: string
+          minLength: 1
+      required:
+      - cardId
+      - balance
+      - reservedAmount
+      - availableBalance
+      - currency
+    ClosureReceipt:
+      type: object
+      required:
+      - card
+      - returnedAmount
+      - currency
+      properties:
+        card:
+          $ref: '#/components/schemas/Card'
+        returnedAmount:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Restitution simulée en centimes.
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+        operationId:
+          type: string
+          description: Identifiant stable de la restitution lorsqu’un mouvement est effectué.
+    ReconciliationLedgerEntry:
+      type: object
+      properties:
+        operationId:
+          type: string
+          minLength: 1
+        type:
+          type: string
+          enum:
+          - CAPTURE
+          - REFUND
+        direction:
+          type: string
+          enum:
+          - CREDIT
+          - DEBIT
+        amount:
+          type: integer
+          format: int64
+          minimum: 0
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          example: MAD
+        createdAt:
+          type: string
+          format: date-time
+        transactionId:
+          type: string
+          minLength: 1
+        accountId:
+          type: string
+          minLength: 1
+          description: Absent pour une provision prépayée indépendante.
+        fundingSourceId:
+          type: string
+          description: Source interne (compte ou provision).
+        cardId:
+          type: string
+          description: Carte concernée, si applicable.
+        transactionStatus:
+          type: string
+          enum:
+          - CAPTUREE
+          - REMBOURSEE
+          description: 'État courant de la transaction : une capture reste une écriture définitive même après remboursement.'
+      required:
+      - operationId
+      - type
+      - direction
+      - amount
+      - currency
+      - createdAt
+      - transactionId
+      - transactionStatus
+  parameters:
+    ClientIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Clé stable par intention de modification; même clé et même demande = réponse initiale; clé réutilisée
+        avec une demande différente = 409. Nouvelle intention = nouvelle clé.
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 128
+    CorrelationId:
+      name: X-Correlation-ID
+      in: header
+      required: true
+      description: Identifiant de corrélation transmis sans changement par A puis B.
+      schema:
+        type: string
+        minLength: 1
+    Traceparent:
+      name: traceparent
+      in: header
+      required: false
+      description: Contexte W3C propagé de A vers B et C.
+      schema:
+        type: string
+x-source-contracts:
+  c-base: cartati-equipe-c-openapi-v0_2_0.yaml
+  requirements: Cahier_des_charges_CARTATI.pdf, sections 3 à 8
+  shared-integration: Contrat B-C à conserver dans le dépôt partagé, hors périmètre de ce fichier.
+x-decisions-a-valider:
+- id: C-AD-04
+  sujet: Sécurité interservices
+  decision: Valider identité JWT utilisateur et identité du service reconciliation-service, émetteur/audience/permissions
+    et accès réseau. Refuser JWT utilisateur pour le ledger interne.
+- id: C-AD-05
+  sujet: Plafonds et droits
+  decision: Agent habilité modifie les plafonds, client consulte; politique produit/niveau d’identification, fenêtres
+    de calcul, restauration du plafond après remboursement à choisir. Définir permissions d’administration et de réconciliation.
+- id: C-AD-06
+  sujet: Date métier et batch
+  decision: Compensation JSON proposée par B; valider journée, cutoff, fuseau, transport HTTP/broker, lecture stable
+    du ledger et relances, résolution des écarts. Choisir Kafka ou RabbitMQ sans double consommation.
+- id: C-AD-08
+  sujet: Socle et portefeuille
+  decision: Aligner UUID utilisateurs et permissions sur le socle corrigé, confirmer emplacement de l’identité; API
+    wallet porteur ultérieure si bonus validé.
+x-state-machine:
+  statuses:
+  - EN_ATTENTE
+  - AUTORISEE
+  - REFUSEE
+  - ANNULEE
+  - CAPTUREE
+  - REMBOURSEE
+  transitions:
+  - from: EN_ATTENTE
+    to:
+    - AUTORISEE
+    - REFUSEE
+    - ANNULEE
+  - from: AUTORISEE
+    to:
+    - CAPTUREE
+    - ANNULEE
+  - from: CAPTUREE
+    to:
+    - CAPTUREE
+    - REMBOURSEE
+    condition: Remboursement partiel = CAPTUREE; total = REMBOURSEE.
+  notes: ANNULEE anticipée possible sans autorisation préexistante; aucune transition depuis un état terminal. C conserve
+    décision historique et état courant séparément. Mapping des cas limites à confirmer avec A/B.
+x-idempotency-policy:
+  scope: Service ou acteur authentifié + type opération + ressource/identifiant; unicité en base et résultat persisté
+    atomiquement avec effet financier. Ne jamais stocker corps bruts, OTP, JWE ou secrets.
+  sameKeySamePayload: Même résultat initial sans nouvel effet.
+  sameKeyDifferentPayload: HTTP 409 IDEMPOTENCY_CONFLICT; aucune modification financière.
+  distinctIntents: Chaque dépôt ou recharge volontaire possède son propre operationId stable. Nouvelle intention de
+    modification = nouvelle clé d’idempotence.
+x-monetary-rules:
+- Centimes entiers int64 sur le réseau, BigDecimal dans Java, conversion exacte; aucun double. Devise MAD proposée;
+  les longueurs des devises B-C sont conservées.
+- Solde disponible = solde comptable - réservations actives; les fonds et plafonds sont protégés par verrou/version
+  et transaction atomique locale.
+- Réservation à l’autorisation, capture intégrale débite le solde comptable, reversal avant capture libère la réservation
+  et la consommation associée, remboursement crédite la source originale.
+- Calcul des plafonds en périodes métier; consommation tient compte des réservations actives; remboursement et frontière
+  de période à valider.
+x-implementation-notes:
+- Une base PostgreSQL pour issuer-core-service, une pour reconciliation-service. Accès au ledger uniquement via API
+  interne authentifiée.
+- Configurer Gateway, les health checks par service et les droits de propriété. Exclure les données sensibles des
+  logs et traces.
+- Le contrat B-C partagé reste obligatoire pour implémenter les paiements, OTP, reversal, capture, remboursement et
+  réception de compensation; son absence ici ne supprime aucune obligation de C.
+- Les règles et permissions proposées doivent être approuvées avant développement.
