@@ -1,3 +1,4 @@
+```yaml
 spring:
   application:
     name: reconciliation-service
@@ -29,3 +30,4 @@ eureka:
     fetch-registry: true
     service-url:
       defaultZone: ${EUREKA_URL:http://127.0.0.1:8761/eureka/}
+```
