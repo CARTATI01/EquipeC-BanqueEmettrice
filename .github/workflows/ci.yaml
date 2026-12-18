@@ -29,9 +29,9 @@ jobs:
       fail-fast: false
       matrix:
         # A ADAPTER : noms des dossiers des microservices de l'equipe C
-        service:
-          - issuer-service
-          - card-service
+          service:
+            - issuer-core-service
+            - reconciliation-service
     uses: CARTATI01/Template-contract/.github/workflows/docker-publish.yml@main
     with:
       service: ${{ matrix.service }}
