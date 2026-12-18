@@ -2,9 +2,13 @@ name: CI - Equipe C (Banque emettrice)
 
 on:
   push:
-    branches: [main, 'feature/**']
+    branches:
+      - main
+      - 'feat/**'
+      - 'feature/**'
   pull_request:
-    branches: [main]
+    branches:
+      - main
   workflow_dispatch:
 
 # Les permissions du workflow appelant limitent celles des workflows appeles :
