@@ -1,0 +1,29 @@
+
+# Maven / Java
+target/
+*.class
+*.jar
+*.war
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+
+# Docker
+*.pid

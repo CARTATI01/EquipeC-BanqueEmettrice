@@ -1,0 +1,120 @@
+
+services:
+
+  # ---------------- DISCOVERY SERVICE ----------------
+  discovery-service:
+    image: ghcr.io/cartati01/discovery-service:main
+    container_name: discovery-service
+    ports:
+      - "8761:8761"
+    restart: unless-stopped
+
+  # ---------------- GATEWAY SERVICE ----------------
+  gateway-service:
+    image: ghcr.io/cartati01/gateway-service:main
+    container_name: gateway-service
+    ports:
+      - "8085:8080"
+    depends_on:
+      - discovery-service
+    restart: unless-stopped
+
+  # ---------------- POSTGRESQL ----------------
+  postgres:
+    image: postgres:16
+    container_name: cartati-postgres
+    environment:
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME:-cartati}
+    ports:
+      - "5434:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME} -d ${DB_NAME:-cartati}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ---------------- USER SERVICE ----------------
+  user-service:
+    image: ghcr.io/cartati01/user-service:main
+    container_name: user-service
+    environment:
+      DB_USERNAME: ${DB_USERNAME}
+      DB_PASSWORD: ${DB_PASSWORD}
+      ADMIN_PHONE: ${ADMIN_PHONE}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${DB_NAME:-cartati}
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-service:8761/eureka/
+    depends_on:
+      postgres:
+        condition: service_healthy
+      discovery-service:
+        condition: service_started
+    restart: unless-stopped
+
+  # ---------------- ISSUER CORE SERVICE ----------------
+  issuer-core-service:
+    build:
+      context: ./issuer-core-service
+      dockerfile: Dockerfile
+    image: issuer-core-service:local
+    container_name: issuer-core-service
+    ports:
+      - "8082:8082"
+    environment:
+      SERVER_PORT: 8082
+
+      # Activation du profil Docker
+      SPRING_PROFILES_ACTIVE: docker
+
+      # Connexion PostgreSQL
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${DB_NAME:-cartati}
+      SPRING_DATASOURCE_USERNAME: ${DB_USERNAME}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+
+      # Connexion Eureka
+      EUREKA_URL: http://discovery-service:8761/eureka/
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      discovery-service:
+        condition: service_started
+    restart: unless-stopped
+
+  # ---------------- RECONCILIATION SERVICE ----------------
+  reconciliation-service:
+    build:
+      context: ./reconciliation-service
+      dockerfile: Dockerfile
+    image: reconciliation-service:local
+    container_name: reconciliation-service
+    ports:
+      - "8083:8083"
+    environment:
+      SERVER_PORT: 8083
+
+      # Activation du profil Docker
+      SPRING_PROFILES_ACTIVE: docker
+
+      # Connexion PostgreSQL
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${DB_NAME:-cartati}
+      SPRING_DATASOURCE_USERNAME: ${DB_USERNAME}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+
+      # Connexion Eureka
+      EUREKA_URL: http://discovery-service:8761/eureka/
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      discovery-service:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
