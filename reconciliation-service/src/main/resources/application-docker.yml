@@ -6,12 +6,9 @@ spring:
     driver-class-name: org.postgresql.Driver
 
   jpa:
-    hibernate:
-      ddl-auto: update
     show-sql: false
-    properties:
-      hibernate:
-        default_schema: reconciliation
 
   flyway:
-    enabled: false
+    url: ${SPRING_DATASOURCE_URL}
+    user: ${SPRING_FLYWAY_USER}
+    password: ${SPRING_FLYWAY_PASSWORD}

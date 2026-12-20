@@ -4,5 +4,3 @@ spring:
     username: sa
     password:
     driver-class-name: org.h2.Driver
-  flyway:
-    locations: classpath:db/migration

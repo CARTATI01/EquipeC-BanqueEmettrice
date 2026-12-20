@@ -9,14 +9,38 @@ services:
       - "8761:8761"
     restart: unless-stopped
 
+  # ---------------- REDIS ----------------
+  redis:
+    image: redis:7-alpine
+    container_name: cartati-redis
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   # ---------------- GATEWAY SERVICE ----------------
   gateway-service:
     image: ghcr.io/cartati01/gateway-service:main
     container_name: gateway-service
     ports:
       - "8085:8080"
+    environment:
+      # Connexion Eureka
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-service:8761/eureka/
+      EUREKA_URL: http://discovery-service:8761/eureka/
+
+      # Connexion Redis
+      SPRING_DATA_REDIS_HOST: redis
+
     depends_on:
-      - discovery-service
+      discovery-service:
+        condition: service_started
+      redis:
+        condition: service_healthy
     restart: unless-stopped
 
   # ---------------- POSTGRESQL ----------------
@@ -43,12 +67,28 @@ services:
     image: ghcr.io/cartati01/user-service:main
     container_name: user-service
     environment:
-      DB_USERNAME: ${DB_USERNAME}
-      DB_PASSWORD: ${DB_PASSWORD}
+      DB_USERNAME: ${USER_SERVICE_DB_USERNAME:-user_service_app}
+      DB_PASSWORD: ${USER_SERVICE_DB_PASSWORD:-}
+
+      # Configuration administrateur
       ADMIN_PHONE: ${ADMIN_PHONE}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?ADMIN_EMAIL is required}
+
+      # Configuration JWT
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+
+      # Connexion PostgreSQL
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${DB_NAME:-cartati}
+      SPRING_DATASOURCE_USERNAME: ${USER_SERVICE_DB_USERNAME:-user_service_app}
+      SPRING_DATASOURCE_PASSWORD: ${USER_SERVICE_DB_PASSWORD:-}
+      SPRING_FLYWAY_URL: jdbc:postgresql://postgres:5432/${DB_NAME:-cartati}
+      SPRING_FLYWAY_USER: ${USER_SERVICE_FLYWAY_USERNAME:-user_service_flyway}
+      SPRING_FLYWAY_PASSWORD: ${USER_SERVICE_FLYWAY_PASSWORD:-}
+
+      # Connexion Eureka
       EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://discovery-service:8761/eureka/
+
     depends_on:
       postgres:
         condition: service_healthy
@@ -72,9 +112,11 @@ services:
       SPRING_PROFILES_ACTIVE: docker
 
       # Connexion PostgreSQL
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${DB_NAME:-cartati}
-      SPRING_DATASOURCE_USERNAME: ${DB_USERNAME}
-      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/issuer_core
+      SPRING_DATASOURCE_USERNAME: issuer_core_app
+      SPRING_DATASOURCE_PASSWORD: ${ISSUER_CORE_DB_PASSWORD:-}
+      SPRING_FLYWAY_USER: issuer_core_flyway
+      SPRING_FLYWAY_PASSWORD: ${ISSUER_CORE_FLYWAY_PASSWORD:-}
 
       # Connexion Eureka
       EUREKA_URL: http://discovery-service:8761/eureka/
@@ -102,9 +144,11 @@ services:
       SPRING_PROFILES_ACTIVE: docker
 
       # Connexion PostgreSQL
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${DB_NAME:-cartati}
-      SPRING_DATASOURCE_USERNAME: ${DB_USERNAME}
-      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/reconciliation
+      SPRING_DATASOURCE_USERNAME: reconciliation_app
+      SPRING_DATASOURCE_PASSWORD: ${RECONCILIATION_DB_PASSWORD:-}
+      SPRING_FLYWAY_USER: reconciliation_flyway
+      SPRING_FLYWAY_PASSWORD: ${RECONCILIATION_FLYWAY_PASSWORD:-}
 
       # Connexion Eureka
       EUREKA_URL: http://discovery-service:8761/eureka/

@@ -1,0 +1,8 @@
+# A utiliser uniquement pour le premier demarrage sur une base neuve isolee.
+services:
+  user-service:
+    environment:
+      DB_USERNAME: user_service_flyway
+      DB_PASSWORD: ${USER_SERVICE_FLYWAY_PASSWORD:?Provisionner User Service}
+      SPRING_DATASOURCE_USERNAME: user_service_flyway
+      SPRING_DATASOURCE_PASSWORD: ${USER_SERVICE_FLYWAY_PASSWORD:?Provisionner User Service}
