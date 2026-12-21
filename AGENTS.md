@@ -24,6 +24,29 @@ Ne pas dupliquer les fonctionnalités du socle.
 
 Respecter l'organisation Package by Feature existante. Ne pas restructurer inutilement le projet.
 
+L'Équipe C représente une seule banque émettrice fictive. Ses comptes, cartes
+et sources de financement lui appartiennent implicitement. Ne pas créer
+d'entité `Bank`, ajouter de `bankId` ni introduire de mécanisme multibanque.
+L'identification bancaire et les plages BIN seront configurées au besoin.
+Leurs valeurs restent à coordonner avec l'Équipe B.
+
+## Règles communes obligatoires CARTATI
+
+1. Échanger des montants entiers en centimes. Utiliser `BigDecimal` en Java, jamais `double` ou `float`.
+2. L'Équipe A génère le `transactionId`. Le transmettre inchangé jusqu'à C et le renseigner dans les logs transactionnels.
+3. Une même demande rejouée retourne la même réponse, sans double débit ni nouvel effet de réussite.
+4. Partager les statuts `EN_ATTENTE`, `AUTORISEE`, `REFUSEE`, `ANNULEE`, `CAPTUREE` et `REMBOURSEE`. Documenter et respecter les transitions autorisées.
+5. Utiliser les codes de refus validés pour solde insuffisant, carte bloquée, carte expirée, plafond dépassé, OTP invalide, suspicion de fraude et banque indisponible. Respecter les valeurs exactes des contrats partagés.
+6. Documenter les timeouts et la procédure d'annulation sans deuxième débit.
+7. Protéger les soldes et provisions contre les accès simultanés.
+8. Masquer le PAN partout sauf pendant son traitement autorisé chez l'émetteur. Exclure des logs le PAN complet, le CVV et l'OTP.
+9. Utiliser ISO 8601 en UTC pour les dates échangées et restituées.
+
+Les tests d'intégration monétique devront couvrir un paiement accepté, chaque
+code de refus, un timeout de l'émetteur suivi d'une annulation automatique,
+une demande répétée, les remboursements total et partiel, et la réconciliation
+avec une transaction manquante. Voir [les règles métier](docs/business-rules.md).
+
 ## 3. Environnement technique
 
 - Java 21.
@@ -232,9 +255,8 @@ feat/CFL-31-banking-domain.
 Ne pas considérer comme définitivement validés :
 
 - Les transitions autorisées de vérification d'identité.
-- L'obligation d'une identité VERIFIED avant ouverture d'un compte.
-- Le nombre de comptes autorisés par client.
-- La devise MAD comme unique devise.
+- Un éventuel plafond du nombre de comptes par client. CFL-35 autorise plusieurs comptes.
+- La généralisation de MAD comme devise unique. CFL-34 et CFL-35 utilisent MAD à ce stade.
 - Les barèmes exacts des plafonds.
 - La durée et le nombre de tentatives OTP de paiement.
 - L'arbitrage concurrent capture/reversal.

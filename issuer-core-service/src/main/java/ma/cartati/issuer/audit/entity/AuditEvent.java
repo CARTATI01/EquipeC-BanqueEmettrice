@@ -1,0 +1,94 @@
+package ma.cartati.issuer.audit.entity;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.UUID;
+import ma.cartati.issuer.audit.enums.AuditAction;
+import ma.cartati.issuer.audit.enums.AuditActorRole;
+import ma.cartati.issuer.audit.enums.AuditOutcome;
+import ma.cartati.issuer.audit.enums.AuditReasonCode;
+import ma.cartati.issuer.audit.enums.AuditResourceType;
+import org.hibernate.annotations.Immutable;
+
+@Entity
+@Immutable
+@Table(name = "audit_events")
+public class AuditEvent {
+
+    @Id
+    private UUID id;
+
+    @Column(nullable = false)
+    private UUID actorId;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 16)
+    private AuditActorRole actorRole;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 32)
+    private AuditAction action;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 24)
+    private AuditResourceType resourceType;
+
+    @Column(nullable = false)
+    private UUID resourceId;
+
+    @Column(length = 128)
+    private String transactionId;
+
+    @Enumerated(EnumType.STRING)
+    @Column(length = 32)
+    private AuditReasonCode reasonCode;
+
+    @Column(nullable = false)
+    private Instant occurredAt;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 16)
+    private AuditOutcome outcome;
+
+    protected AuditEvent() {
+    }
+
+    public AuditEvent(UUID actorId, AuditActorRole actorRole, AuditAction action, AuditResourceType resourceType,
+                      UUID resourceId, String transactionId, AuditReasonCode reasonCode,
+                      Instant occurredAt, AuditOutcome outcome) {
+        this.id = UUID.randomUUID();
+        this.actorId = Objects.requireNonNull(actorId, "actorId");
+        this.actorRole = Objects.requireNonNull(actorRole, "actorRole");
+        this.action = Objects.requireNonNull(action, "action");
+        this.resourceType = Objects.requireNonNull(resourceType, "resourceType");
+        this.resourceId = Objects.requireNonNull(resourceId, "resourceId");
+        this.occurredAt = Objects.requireNonNull(occurredAt, "occurredAt");
+        this.outcome = Objects.requireNonNull(outcome, "outcome");
+
+        AuditReasonCode expectedReason = switch (outcome) {
+            case SUCCESS -> null;
+            case REJECTED -> AuditReasonCode.BUSINESS_RULE_REJECTED;
+            case FAILURE -> AuditReasonCode.TECHNICAL_FAILURE;
+        };
+        if (reasonCode != expectedReason) {
+            throw new IllegalArgumentException("Audit reason does not match outcome");
+        }
+        AuditResourceType expectedResource = action == AuditAction.ACCOUNT_OPENING && outcome != AuditOutcome.SUCCESS
+                ? AuditResourceType.CLIENT : AuditResourceType.BANK_ACCOUNT;
+        if (resourceType != expectedResource) {
+            throw new IllegalArgumentException("Audit resource does not match action and outcome");
+        }
+        if (transactionId != null && (transactionId.isBlank() || transactionId.length() > 128
+                || transactionId.codePoints().anyMatch(Character::isISOControl))) {
+            throw new IllegalArgumentException("Invalid audit transaction identifier");
+        }
+        this.transactionId = transactionId;
+        this.reasonCode = reasonCode;
+    }
+}

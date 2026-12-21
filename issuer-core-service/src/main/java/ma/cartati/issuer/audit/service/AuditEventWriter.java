@@ -1,0 +1,82 @@
+package ma.cartati.issuer.audit.service;
+
+import jakarta.persistence.PersistenceException;
+import java.time.Clock;
+import java.util.UUID;
+import ma.cartati.issuer.audit.entity.AuditEvent;
+import ma.cartati.issuer.audit.enums.AuditAction;
+import ma.cartati.issuer.audit.enums.AuditOutcome;
+import ma.cartati.issuer.audit.enums.AuditReasonCode;
+import ma.cartati.issuer.audit.enums.AuditResourceType;
+import ma.cartati.issuer.audit.repository.AuditEventRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.dao.DataAccessException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@Service
+public class AuditEventWriter {
+
+    private static final Logger LOG = LoggerFactory.getLogger(AuditEventWriter.class);
+    private final AuditEventRepository events;
+    private final AuditActorContext actors;
+    private final Clock clock;
+    private final TransactionTemplate failedAttempt;
+
+    AuditEventWriter(AuditEventRepository events, AuditActorContext actors, @Qualifier("auditClock") Clock clock,
+                     PlatformTransactionManager transactions) {
+        this.events = events;
+        this.actors = actors;
+        this.clock = clock;
+        this.failedAttempt = new TransactionTemplate(transactions);
+        failedAttempt.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void recordSuccess(AuditAction action, UUID accountId, String transactionId) {
+        var event = event(action, AuditResourceType.BANK_ACCOUNT, accountId, transactionId, AuditOutcome.SUCCESS, null);
+        try {
+            events.insert(event);
+        } catch (DataAccessException | PersistenceException failure) {
+            throw new IllegalStateException("Success audit could not be recorded");
+        }
+    }
+
+    /**
+     * Call outside the completed business transaction while the authenticated actor is still available.
+     * Returns false when the attempt could not be audited. The caller retains the original failure.
+     */
+    public boolean recordFailedAttempt(AuditAction action, UUID targetId, String transactionId, AuditReasonCode reason) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            LOG.warn("Failed-attempt audit requires a completed business transaction");
+            return false;
+        }
+        try {
+            var outcome = switch (reason) {
+                case BUSINESS_RULE_REJECTED -> AuditOutcome.REJECTED;
+                case TECHNICAL_FAILURE -> AuditOutcome.FAILURE;
+            };
+            var resource = action == AuditAction.ACCOUNT_OPENING ? AuditResourceType.CLIENT : AuditResourceType.BANK_ACCOUNT;
+            var event = event(action, resource, targetId, transactionId, outcome, reason);
+            failedAttempt.executeWithoutResult(status -> events.insert(event));
+            return true;
+        } catch (RuntimeException failure) {
+            LOG.warn("Failed-attempt audit could not be recorded");
+            return false;
+        }
+    }
+
+    private AuditEvent event(AuditAction action, AuditResourceType resource, UUID target, String transactionId,
+                             AuditOutcome outcome, AuditReasonCode reason) {
+        var actor = actors.requireActor();
+        return new AuditEvent(actor.id(), actor.role(), action, resource, target, transactionId, reason, clock.instant(),
+                outcome);
+    }
+}

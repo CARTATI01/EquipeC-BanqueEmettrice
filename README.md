@@ -102,9 +102,19 @@ utiliser une nouvelle transaction une fois la tentative perdante annulée.
 
 `FundingSourceRepository.findById(UUID)` convient aux lectures ordinaires.
 Pour modifier les soldes, le service financier ouvre une transaction Spring
-en écriture et utilise `findByIdForUpdate(UUID)` comme première lecture de
-la source. La méthode exige une transaction existante et demande un verrou
-`PESSIMISTIC_WRITE`.
+en écriture sous `READ COMMITTED` et utilise `findByIdForUpdate(UUID)` comme
+premier accès à cette source dans le contexte de persistance. La méthode exige
+une transaction existante. Elle refuse un contexte qui contient déjà la source
+ou un proxy de celle-ci, afin de préserver les modifications locales et
+d'éviter une lecture obsolète.
+
+Le repository exécute un `SELECT id FROM funding_sources WHERE id = ? FOR UPDATE`
+avant le chargement polymorphe JPA. Les deux opérations utilisent la même
+session Hibernate et la même connexion transactionnelle. Le chargement
+intervient après l'attente éventuelle du verrou et contourne le cache partagé.
+Le repository ne rafraîchit ni ne détache les entités déjà gérées. Une
+transaction qui détient déjà la source verrouillée poursuit le travail avec
+l'instance qu'elle a obtenue au premier appel.
 
 La lecture verrouillée, la validation des règles métier, la mutation et la
 persistance des effets financiers doivent appartenir à cette même transaction.
@@ -123,8 +133,7 @@ Les contraintes sur le statut et les soldes vérifient l'état final de la ligne
 Un `UPDATE` direct peut donc contourner une transition, y compris
 l'irréversibilité de la clôture.
 
-Les recherches actuelles sur H2 et PostgreSQL utilisent un UUID absent.
-Quatre vérifications sont obligatoires en CFL-35 sur PostgreSQL isolé.
+Les tests de CFL-35 couvrent les vérifications suivantes sur PostgreSQL isolé.
 
 1. Persister un `BankAccount` avec le rôle applicatif, vider le contexte JPA
    puis relire via `FundingSourceRepository`. Vérifier le type concret, la clé
@@ -140,6 +149,68 @@ Quatre vérifications sont obligatoires en CFL-35 sur PostgreSQL isolé.
 4. Vérifier les droits du rôle applicatif sur la table racine et la table
    `BankAccount`. Confirmer la persistance avec les droits minimaux et le refus
    des suppressions sur les deux tables.
+
+### Comptes bancaires CFL-35
+
+`BankAccount` partage sa clé primaire avec `FundingSource`. Flyway prépare
+la séquence `bank_account_number_seq` de 1 à 999999999999, sans cycle.
+`BankAccountNumberGenerator` utilise `nextval` et produit un numéro au format
+`CPT-` suivi de douze chiffres. Les trous après rollback sont acceptés.
+L'épuisement de la séquence fait échouer la génération. La contrainte unique
+sur `account_number` reste la garantie finale en base.
+
+`BankAccountRepository` permet la recherche par UUID, numéro et titulaire,
+ainsi que l'enregistrement. La recherche par titulaire accepte une pagination
+interne et applique un ordre stable par date d'ouverture décroissante puis UUID.
+Le contrat HTTP expose actuellement un tableau et le futur service devra
+vérifier les habilitations et la propriété du compte.
+
+La clôture métier exige un agent et une date. Le statut réside dans
+`funding_sources` et les informations de clôture dans `bank_accounts`. Les
+contraintes SQL locales vérifient notamment les soldes de la racine ainsi que
+la paire et la chronologie des champs de clôture dans la table fille. Le service
+devra persister les deux lignes dans une seule transaction et passer par le
+domaine pour préserver leur cohérence. Le futur contrôle des cartes encore
+utilisables ou réactivables se fera avant la clôture, dès que les entités carte
+seront disponibles.
+
+Le contrat interne représente encore `clientId` par une chaîne générique et
+illustre l'ouverture par `CLIENT001`. Le domaine utilise l'UUID du User Service
+et le futur service exigera une identité `VERIFIED`. La route de clôture impose
+également l'absence d'opération en cours et laisse les remboursements tardifs
+ouverts. Le contrôle des opérations en cours relève du futur service. Les
+remboursements tardifs sur compte clôturé sont hors du périmètre académique
+actuel. Ces écarts seront traités avant l'exposition des routes.
+
+### Audit métier des comptes
+
+Le futur appelant écrit un succès dans le callback exécuté à la première
+utilisation de la clé d'idempotence. Mutation, événement de succès et résultat
+idempotent appartiennent à la transaction physique ouverte par
+`IdempotencyService.execute`. Le writer exige cette transaction. Une erreur
+d'insertion annule l'opération. Un rejeu restitue le résultat sans réexécuter
+le callback.
+
+Le futur appelant enregistre un refus ou un échec après le rollback, tant que
+le principal authentifié est encore disponible. L'écriture utilise une
+transaction distincte. Une ouverture refusée ou échouée cible l'UUID du
+client avec le type `CLIENT`. Si l'audit est indisponible, cette écriture
+retourne `false` et émet un avertissement constant. Le service conserve l'erreur
+métier d'origine. La tentative peut alors manquer dans le journal. Les requêtes
+non authentifiées relèvent des journaux de sécurité.
+
+Le rôle applicatif dispose de `SELECT` et `INSERT` sur `audit_events`. Les
+projections pour ADMIN exposent uniquement les champs d'audit, sans jointure
+vers les soldes. L'ordre est décroissant par date puis UUID, avec au plus
+100 résultats par appel et une borne temporelle haute exclusive. Avant
+l'exposition d'une consultation HTTP, prévoir un événement `AUDIT_ACCESS` qui
+trace l'accès sans traiter le contenu consulté ni déclencher sa propre lecture.
+
+Le `transactionId` est une référence de corrélation interne de confiance,
+fournie à l'audit uniquement après validation du flux métier. Sa valeur est
+conservée à l'identique, dans une limite technique de 128 caractères et sans
+caractères de contrôle. Le contrat interéquipes devra confirmer cette limite
+avant le raccordement monétique. Les motifs d'audit sont des codes internes.
 
 ## Reconciliation Service
 
