@@ -72,6 +72,32 @@ Les futurs tests de concurrence financière utiliseront PostgreSQL 16 avec
 Testcontainers pour exercer les transactions, les verrous et les contraintes du
 moteur de déploiement.
 
+### Tests CFL-33 et future transaction de dépôt
+
+`mvn -B -pl issuer-core-service test` exécute les tests unitaires, MockMvc et
+H2. Pour inclure les scénarios PostgreSQL, démarrer Docker et ajouter
+`-Dcfl33.postgres.tests=true`. Testcontainers crée son propre PostgreSQL 16
+avec des identifiants temporaires et des données en mémoire. Les tests
+ignorent les URL JDBC de développement, y compris pour Flyway.
+
+Sous Docker Desktop, si Testcontainers sélectionne le mauvais moteur,
+récupérer l'adresse du contexte Docker actif avant de lancer Maven. Avec
+Docker Engine 29 et Testcontainers 1.21.3, sélectionner aussi une version
+d'API prise en charge par le moteur.
+
+```powershell
+$env:DOCKER_HOST = docker context inspect --format '{{.Endpoints.docker.Host}}'
+mvn -B -pl issuer-core-service "-Dcfl33.postgres.tests=true" "-Dapi.version=1.44" test
+```
+
+`IdempotencyService.execute` ouvre actuellement une transaction
+`REQUIRES_NEW`. Un appel depuis une transaction de dépôt déjà ouverte
+pourrait donc valider ses écritures avant une éventuelle annulation de la
+transaction appelante. Lors de l’implémentation de `Deposit`, placer le
+mouvement, la mise à jour du solde, l’écriture du ledger et le résultat
+d’idempotence dans une même transaction. La relecture après un conflit peut
+utiliser une nouvelle transaction une fois la tentative perdante annulée.
+
 ## Reconciliation Service
 
 Le service de rapprochement se trouve dans [`reconciliation-service`](./reconciliation-service).

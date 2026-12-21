@@ -6,7 +6,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 
 @SpringBootTest
 @ActiveProfiles("test")
-class IssuerCoreApplicationTests {
+class IssuerCoreApplicationTests extends IsolatedH2IntegrationTest {
 
     @Test
     void contextLoads() {

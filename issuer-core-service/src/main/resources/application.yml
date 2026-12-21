@@ -1,4 +1,6 @@
 spring:
+  autoconfigure:
+    exclude: org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration
   application:
     name: issuer-core-service
   profiles:
@@ -15,6 +17,14 @@ server:
 
   port: ${SERVER_PORT:8082}
 
+logging:
+  level:
+    # JDBC diagnostics can include conflicting values. Log only sanitized metadata at the application boundary.
+    org.hibernate.engine.jdbc.spi.SqlExceptionHelper: "OFF"
+    org.hibernate.orm.jdbc.bind: "OFF"
+    org.hibernate.orm.jdbc.extract: "OFF"
+    org.springframework.transaction.support.TransactionTemplate: "OFF"
+
 management:
   endpoints:
     web:
@@ -23,6 +33,12 @@ management:
   endpoint:
     health:
       show-details: never
+
+issuer:
+  user-service:
+    base-url: ${USER_SERVICE_BASE_URL:http://127.0.0.1:8081}
+    connect-timeout: ${USER_SERVICE_CONNECT_TIMEOUT:2s}
+    read-timeout: ${USER_SERVICE_READ_TIMEOUT:3s}
 
 eureka:
   client:
