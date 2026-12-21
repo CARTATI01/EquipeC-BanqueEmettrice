@@ -22,6 +22,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import ma.cartati.issuer.funding.repository.FundingSourceRepository;
 import ma.cartati.issuer.idempotency.service.IdempotencyService;
 import ma.cartati.issuer.idempotency.service.IdempotencyService.IdempotencyConflictException;
 import ma.cartati.issuer.idempotency.service.IdempotencyService.Request;
@@ -38,6 +39,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.AdditionalAnswers;
+import org.postgresql.util.PSQLException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
@@ -48,6 +50,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -88,6 +91,12 @@ class IdentityVerificationPostgresTests {
     @Autowired
     private ConcurrentReads reads;
 
+    @Autowired
+    private JdbcTemplate jdbc;
+
+    @Autowired
+    private FundingSourceRepository fundingSources;
+
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry properties) throws SQLException {
         POSTGRES.start();
@@ -124,6 +133,62 @@ class IdentityVerificationPostgresTests {
     @AfterAll
     static void stopPostgres() {
         POSTGRES.stop();
+    }
+
+    @Test
+    @Transactional
+    void fundingSourceLookupsExecuteOnPostgresForAnUnknownId() {
+        UUID id = UUID.randomUUID();
+        assertThat(fundingSources.findById(id)).isEmpty();
+        assertThat(fundingSources.findByIdForUpdate(id)).isEmpty();
+    }
+
+    @Test
+    void fundingSourceMigrationGrantsOnlyRequiredTablePermissions() {
+        var privileges = jdbc.queryForList("""
+                SELECT privilege_type FROM information_schema.table_privileges
+                WHERE table_schema = 'public' AND table_name = 'funding_sources'
+                  AND grantee = current_user AND is_grantable = 'NO'
+                """, String.class);
+        assertThat(privileges).containsExactlyInAnyOrder("SELECT", "INSERT", "UPDATE");
+        assertThat(jdbc.queryForObject("""
+                SELECT has_table_privilege(current_user, 'public.funding_sources', 'DELETE')
+                    OR has_table_privilege(current_user, 'public.funding_sources', 'TRUNCATE')
+                """, Boolean.class)).isFalse();
+    }
+
+    @Test
+    void fundingSourceMigrationEnforcesBalancesAndStatus() {
+        UUID id = UUID.randomUUID();
+        assertThat(jdbc.update("""
+                INSERT INTO funding_sources (id, holder_id, booked_balance, reserved_amount, currency, status, version)
+                VALUES (?, ?, 92233720368547758.07, 0, 'MAD', 'ACTIVE', 0)
+                """, id, UUID.randomUUID())).isEqualTo(1);
+
+        assertFundingConstraint(id, "booked_balance = -0.01", "ck_funding_sources_booked_balance");
+        assertFundingConstraint(id, "booked_balance = 92233720368547758.08", "ck_funding_sources_booked_balance");
+        assertFundingConstraint(id, "reserved_amount = -0.01", "ck_funding_sources_reserved_amount");
+        assertFundingConstraint(id, "reserved_amount = 92233720368547758.08", "ck_funding_sources_reserved_amount");
+        assertFundingConstraint(id, "currency = 'EUR'", "ck_funding_sources_currency");
+        assertFundingConstraint(id, "status = 'UNKNOWN'", "ck_funding_sources_status");
+        assertFundingConstraint(id, "status = 'CLOSED'", "ck_funding_sources_closed_balances");
+        assertThat(jdbc.update("""
+                UPDATE funding_sources SET booked_balance = 0, status = 'CLOSED', version = 1 WHERE id = ?
+                """, id)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT status FROM funding_sources WHERE id = ?", String.class, id))
+                .isEqualTo("CLOSED");
+        assertThatThrownBy(() -> jdbc.update("DELETE FROM funding_sources WHERE id = ?", id))
+                .rootCause().isInstanceOfSatisfying(PSQLException.class,
+                        failure -> assertThat(failure.getSQLState()).isEqualTo("42501"));
+    }
+
+    private void assertFundingConstraint(UUID id, String assignment, String constraint) {
+        assertThatThrownBy(() -> jdbc.update("UPDATE funding_sources SET " + assignment + " WHERE id = ?", id))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .rootCause().isInstanceOfSatisfying(PSQLException.class, failure -> {
+                    assertThat(failure.getSQLState()).isEqualTo("23514");
+                    assertThat(failure.getServerErrorMessage().getConstraint()).isEqualTo(constraint);
+                });
     }
 
     @Test

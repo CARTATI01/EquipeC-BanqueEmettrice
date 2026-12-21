@@ -98,6 +98,49 @@ mouvement, la mise à jour du solde, l’écriture du ledger et le résultat
 d’idempotence dans une même transaction. La relecture après un conflit peut
 utiliser une nouvelle transaction une fois la tentative perdante annulée.
 
+### Verrouillage des sources de financement
+
+`FundingSourceRepository.findById(UUID)` convient aux lectures ordinaires.
+Pour modifier les soldes, le service financier ouvre une transaction Spring
+en écriture et utilise `findByIdForUpdate(UUID)` comme première lecture de
+la source. La méthode exige une transaction existante et demande un verrou
+`PESSIMISTIC_WRITE`.
+
+La lecture verrouillée, la validation des règles métier, la mutation et la
+persistance des effets financiers doivent appartenir à cette même transaction.
+Un résultat vide ne verrouille aucune ligne. Le verrou est libéré à la fin de la
+transaction. Le champ `@Version` reste une protection complémentaire contre les
+mises à jour sur une version périmée.
+
+Le repository expose uniquement les deux méthodes de recherche. Le rôle
+`issuer_core_app` dispose des droits `SELECT`, `INSERT` et `UPDATE` sur
+`funding_sources`.
+
+Les écritures métier passent par l'agrégat pour valider les montants et les
+transitions. En SQL direct, PostgreSQL arrondit les valeurs affectées à
+`NUMERIC(19,2)` avant que les contraintes vérifient les soldes stockés.
+Les contraintes sur le statut et les soldes vérifient l'état final de la ligne.
+Un `UPDATE` direct peut donc contourner une transition, y compris
+l'irréversibilité de la clôture.
+
+Les recherches actuelles sur H2 et PostgreSQL utilisent un UUID absent.
+Quatre vérifications sont obligatoires en CFL-35 sur PostgreSQL isolé.
+
+1. Persister un `BankAccount` avec le rôle applicatif, vider le contexte JPA
+   puis relire via `FundingSourceRepository`. Vérifier le type concret, la clé
+   commune aux deux tables, les soldes et l'incrément de `version` après mutation.
+2. Inspecter le SQL Hibernate pour `findByIdForUpdate` sur ce compte et vérifier
+   que la ligne racine est verrouillée. Avec `JOINED`, la requête polymorphe peut
+   contenir des jointures externes dont PostgreSQL refuse de verrouiller le
+   côté nullable.
+3. Utiliser deux transactions sur deux connexions pour vérifier l'attente,
+   la relecture du solde après le commit et le refus d'une réservation qui
+   dépasserait le disponible. Vérifier aussi la libération du verrou après
+   rollback et le refus d'une écriture sur version périmée.
+4. Vérifier les droits du rôle applicatif sur la table racine et la table
+   `BankAccount`. Confirmer la persistance avec les droits minimaux et le refus
+   des suppressions sur les deux tables.
+
 ## Reconciliation Service
 
 Le service de rapprochement se trouve dans [`reconciliation-service`](./reconciliation-service).
