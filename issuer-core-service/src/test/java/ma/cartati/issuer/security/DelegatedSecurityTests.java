@@ -1,6 +1,7 @@
 package ma.cartati.issuer.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
@@ -13,21 +14,29 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
+import java.net.http.HttpConnectTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import ma.cartati.issuer.IsolatedH2IntegrationTest;
+import ma.cartati.issuer.integration.UserServiceClient;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.boot.web.client.RestClientCustomizer;
+import org.springframework.context.annotation.Bean;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -41,6 +50,7 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 @SpringBootTest(properties = {"eureka.client.enabled=false", "issuer.identity.put-enabled=true"})
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
+@ExtendWith(OutputCaptureExtension.class)
 class DelegatedSecurityTests extends IsolatedH2IntegrationTest {
 
     private static final UUID AGENT = UUID.fromString("a0000000-0000-0000-0000-000000000001");
@@ -48,6 +58,9 @@ class DelegatedSecurityTests extends IsolatedH2IntegrationTest {
     private static final UUID MISSING = UUID.fromString("c0000000-0000-0000-0000-000000000002");
     private static final String ROUTE = "/api/clients/{id}/identity";
     private static final String KEY = "delegated-test-key";
+    // JWT-shaped fixture with a fictional issuer and a deliberately fake signature.
+    private static final String FICTIONAL_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJmaWN0aW9uYWwtdGVzdCJ9.";
+    private static final String FICTIONAL_TIMEOUT = "Bearer " + FICTIONAL_JWT + "connectTimeout";
     private static final List<Call> CALLS = new CopyOnWriteArrayList<>();
     private static final HttpServer USER_SERVICE = startServer();
 
@@ -57,6 +70,8 @@ class DelegatedSecurityTests extends IsolatedH2IntegrationTest {
     private JdbcTemplate jdbc;
     @Autowired
     private ObjectMapper json;
+    @Autowired
+    private UserServiceClient users;
 
     @DynamicPropertySource
     static void userService(DynamicPropertyRegistry registry) {
@@ -219,6 +234,47 @@ class DelegatedSecurityTests extends IsolatedH2IntegrationTest {
         assertNoWrites();
     }
 
+    @ParameterizedTest
+    @CsvSource({"agent,200", "invalid,401", "expired,401", "blocked,403",
+        "unavailable,503", "malformed,503", "connectTimeout,503"})
+    void keepsTheFictionalJwtOutOfLogsExceptionsAndResponses(String scenario, int expected, CapturedOutput output)
+            throws Exception {
+        String token = FICTIONAL_JWT + scenario;
+        String authorization = "Bearer " + token;
+        if (expected == 200) {
+            assertThat(users.currentUser(token).id()).isEqualTo(AGENT);
+        } else {
+            var failure = catchThrowableOfType(UserServiceClient.Failure.class, () -> users.currentUser(token));
+            assertThat(failure).isNotNull();
+            assertThat(failure.status().value()).isEqualTo(expected);
+            assertThat(failure.getMessage()).doesNotContain(token, authorization);
+            assertThat(failure.getCause()).isNull();
+        }
+        CALLS.clear();
+
+        var result = mvc.perform(get(ROUTE, CLIENT).header(HttpHeaders.AUTHORIZATION, authorization))
+                .andExpect(status().is(expected))
+                .andExpect(expected == 200 ? identity("UNVERIFIED") : error(errorCode(expected)))
+                .andReturn();
+        var response = result.getResponse();
+        assertThat(response.getContentAsString()).doesNotContain(token, authorization);
+        assertThat(response.getHeaderNames()).doesNotContain(HttpHeaders.AUTHORIZATION);
+        for (String name : response.getHeaderNames()) {
+            assertThat(response.getHeaders(name)).allSatisfy(value ->
+                    assertThat(value).doesNotContain(token, authorization));
+        }
+        if (result.getResolvedException() != null) {
+            assertThat(result.getResolvedException().getMessage()).doesNotContain(token, authorization);
+        }
+        if (scenario.equals("connectTimeout")) {
+            assertThat(CALLS).isEmpty();
+        } else {
+            assertThat(CALLS).isNotEmpty().allSatisfy(call -> assertThat(call.authorization()).isEqualTo(authorization));
+        }
+        assertThat(output.getAll()).doesNotContain(token, authorization);
+        assertNoWrites();
+    }
+
     @Test
     void missingTargetIsNotAnAuthenticationFailure() throws Exception {
         mvc.perform(decision(MISSING, "agent")).andExpect(status().isNotFound()).andExpect(error("CLIENT_NOT_FOUND"));
@@ -307,7 +363,9 @@ class DelegatedSecurityTests extends IsolatedH2IntegrationTest {
                     String bearer = headers.getFirst(HttpHeaders.AUTHORIZATION);
                     CALLS.add(new Call(path, bearer, headers.getFirst("X-User-Id"), headers.getFirst("X-User-Role")));
                     boolean me = "/api/users/me".equals(path);
-                    int code = switch (bearer == null ? "" : bearer) {
+                    boolean fictional = bearer != null && bearer.startsWith("Bearer " + FICTIONAL_JWT);
+                    String fixture = fictional ? bearer.replace(FICTIONAL_JWT, "") : bearer == null ? "" : bearer;
+                    int code = switch (fixture) {
                         case "Bearer invalid", "Bearer expired" -> 401;
                         case "Bearer blocked", "Bearer restricted" -> 403;
                         case "Bearer unavailable" -> 503;
@@ -322,14 +380,14 @@ class DelegatedSecurityTests extends IsolatedH2IntegrationTest {
                     if (code == 302) {
                         exchange.getResponseHeaders().set("Location", "/unexpected");
                     }
-                    String role = !me ? "CLIENT" : switch (bearer == null ? "" : bearer) {
+                    String role = !me ? "CLIENT" : switch (fixture) {
                         case "Bearer client" -> "CLIENT";
                         case "Bearer admin" -> "ADMIN";
                         default -> "AGENT";
                     };
-                    String body = code == 200 && !"Bearer malformed".equals(bearer)
+                    String body = code == 200 && !"Bearer malformed".equals(fixture)
                             ? "{\"id\":\"%s\",\"role\":\"%s\"}".formatted(me ? AGENT : CLIENT, role)
-                            : "{}";
+                            : fictional ? "Simulated upstream detail: Authorization: " + bearer : "{}";
                     byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
                     exchange.getResponseHeaders().set(HttpHeaders.CONTENT_TYPE, "application/json");
                     exchange.sendResponseHeaders(code, bytes.length);
@@ -346,4 +404,16 @@ class DelegatedSecurityTests extends IsolatedH2IntegrationTest {
     private record Call(String path, String authorization, String userId, String userRole) {
     }
 
+    @TestConfiguration(proxyBeanMethods = false)
+    static class ConnectionTimeoutFixture {
+        @Bean
+        RestClientCustomizer simulateConnectionTimeout() {
+            return builder -> builder.requestInterceptor((request, body, execution) -> {
+                if (FICTIONAL_TIMEOUT.equals(request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION))) {
+                    throw new HttpConnectTimeoutException("Simulated upstream detail: Authorization: " + FICTIONAL_TIMEOUT);
+                }
+                return execution.execute(request, body);
+            });
+        }
+    }
 }

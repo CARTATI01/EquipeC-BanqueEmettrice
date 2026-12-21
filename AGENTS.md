@@ -98,11 +98,33 @@ Ne jamais exposer ou journaliser des secrets, mots de passe, OTP, CVV ou PAN com
 
 Ne jamais lire ou afficher le contenu du fichier .env sans autorisation explicite.
 
+HTTP entre Issuer Core et User Service est réservé au développement isolé.
+Hors développement, utiliser TLS avec validation du certificat et coordonner
+son intégration avec le responsable du socle commun.
+
+Pour les futures fonctionnalités de carte, le client chiffre le PAN, le CVV
+et la date d'expiration avant de les transmettre à l'Équipe A. Utiliser JWE
+Compact Serialization avec `RSA-OAEP-256` pour le chiffrement de clé et
+`A256GCM` pour le chiffrement du contenu. Seule la banque émettrice détient la
+clé privée de déchiffrement. Les clés JWT et les clés de chiffrement des cartes
+doivent être indépendantes.
+
+Ne jamais persister les enveloppes JWE reçues, le CVV ou l'OTP brut. Exclure les
+données sensibles des logs, traces, exceptions et réponses d'erreur, y compris
+des diagnostics HTTP et SQL. La persistance éventuelle du PAN chiffré chez
+l'Équipe C reste à valider avant l'implémentation des cartes. La distribution,
+la rotation et la révocation des clés restent à valider entre les équipes.
+
 ## 7. Idempotence et concurrence
 
 Toute opération financière doit être protégée contre les doubles traitements.
 
 Prévoir des identifiants d'opération stables, des contraintes d'unicité et une persistance atomique des effets financiers.
+
+Pour chaque future opération idempotente, définir explicitement les champs
+autorisés dans la représentation canonique qui produit `requestHash` et dans
+`responseSnapshot`. Exclure des deux les données de carte sensibles, les OTP,
+les enveloppes JWE et les jetons d'authentification.
 
 Utiliser les transactions Spring et les mécanismes de verrouillage JPA appropriés.
 
