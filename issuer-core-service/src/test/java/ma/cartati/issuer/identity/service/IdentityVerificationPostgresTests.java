@@ -8,6 +8,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import jakarta.persistence.EntityManager;
 import java.math.BigDecimal;
@@ -30,9 +35,31 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import ma.cartati.issuer.account.entity.BankAccount;
+import ma.cartati.issuer.account.controller.BankAccountController;
+import ma.cartati.issuer.exception.IssuerExceptionHandler;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import ma.cartati.issuer.account.enums.AccountBlockReason;
+import ma.cartati.issuer.account.enums.AccountClosureReason;
+import ma.cartati.issuer.account.enums.AccountUnblockReason;
 import ma.cartati.issuer.account.repository.BankAccountNumberGenerator;
 import ma.cartati.issuer.account.repository.BankAccountRepository;
+import ma.cartati.issuer.account.service.AccountOpeningAccess;
+import ma.cartati.issuer.account.service.BankAccountConfiguration;
+import ma.cartati.issuer.account.service.BankAccountConsultation;
+import ma.cartati.issuer.account.service.BankAccountClosure;
+import ma.cartati.issuer.account.service.ClosedAccount;
+import ma.cartati.issuer.account.service.ClosureCheckResult;
+import ma.cartati.issuer.account.service.LinkedCardClosureCheck;
+import ma.cartati.issuer.account.service.PendingOperationClosureCheck;
+import ma.cartati.issuer.account.service.AccountView;
+import ma.cartati.issuer.account.service.BankAccountReadException;
+import ma.cartati.issuer.account.service.BankAccountService;
+import ma.cartati.issuer.account.service.BankAccountStatusOperations;
+import ma.cartati.issuer.account.service.AccountStatusChange;
+import ma.cartati.issuer.account.service.AccountStatusException;
 import ma.cartati.issuer.audit.enums.AuditAction;
+import ma.cartati.issuer.audit.enums.AuditBusinessReason;
 import ma.cartati.issuer.audit.enums.AuditActorRole;
 import ma.cartati.issuer.audit.enums.AuditOutcome;
 import ma.cartati.issuer.audit.enums.AuditReasonCode;
@@ -82,6 +109,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -97,7 +125,9 @@ import org.testcontainers.containers.PostgreSQLContainer;
 @ActiveProfiles("test")
 @Import({IdentityVerificationPostgresTests.ConcurrentReadsConfiguration.class, IdempotencyService.class,
         BankAccountNumberGenerator.class, AuditActorContext.class, AuditClockConfiguration.class,
-        AuditEventWriter.class, AuditEventReader.class, AuditEventRepository.class})
+        AuditEventWriter.class, AuditEventReader.class, AuditEventRepository.class,
+        BankAccountService.class, BankAccountConfiguration.class, BankAccountConsultation.class,
+        BankAccountStatusOperations.class, BankAccountClosure.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @ExtendWith(OutputCaptureExtension.class)
 class IdentityVerificationPostgresTests {
@@ -148,6 +178,18 @@ class IdentityVerificationPostgresTests {
     @Autowired
     private AuditEventReader auditReader;
 
+    @Autowired
+    private BankAccountService bankAccounts;
+
+    @MockitoBean
+    private AccountOpeningAccess openingAccess;
+
+    @MockitoBean
+    private LinkedCardClosureCheck linkedCards;
+
+    @MockitoBean
+    private PendingOperationClosureCheck pendingOperations;
+
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry properties) throws SQLException {
         POSTGRES.start();
@@ -187,16 +229,905 @@ class IdentityVerificationPostgresTests {
     }
 
     @Test
+    void httpOpeningReturnsTheOriginalAccountAfterStateChangesAndCommitsOneAudit() {
+        UUID agent = UUID.randomUUID();
+        UUID holder = verifiedOpeningClient(agent);
+        allowOpening(agent, holder);
+        var mvc = accountMvc();
+        asAuditActor(agent, "AGENT", () -> {
+            try {
+                var initial = openAccountHttp(mvc, holder, "postgres-http-opening").getResponse();
+                assertThat(initial.getStatus()).isEqualTo(201);
+                UUID id = jdbc.queryForObject("SELECT id FROM funding_sources WHERE holder_id = ?", UUID.class, holder);
+                new TransactionTemplate(transactionManager).executeWithoutResult(status ->
+                        fundingSources.findByIdForUpdate(id).orElseThrow().credit(BigDecimal.TEN));
+                var replay = openAccountHttp(mvc, holder, "postgres-http-opening").getResponse();
+                assertThat(replay.getStatus()).isEqualTo(201);
+                assertThat(replay.getContentAsString()).isEqualTo(initial.getContentAsString()).contains("\"balance\":0");
+                assertThat(openingSuccessCount(agent)).isEqualTo(1);
+                assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE actor_id = ?",
+                        Integer.class, agent.toString())).isEqualTo(1);
+            } catch (Exception failure) {
+                throw new AssertionError(failure);
+            }
+        });
+    }
+
+    private MockMvc accountMvc() {
+        return org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new BankAccountController(bankAccounts))
+                .setControllerAdvice(new IssuerExceptionHandler()).build();
+    }
+
+    @Test
+    void httpReadKeepsTheSameNotFoundResponseForMissingAndUnownedAccounts() {
+        UUID client = UUID.randomUUID();
+        UUID unowned = createFundedAccount(new TransactionTemplate(transactionManager));
+        UUID missing = UUID.randomUUID();
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(client, "CLIENT")));
+        var mvc = accountMvc();
+        asAuditActor(client, "CLIENT", () -> {
+            try {
+                var json = new com.fasterxml.jackson.databind.ObjectMapper();
+                for (UUID id : List.of(unowned, missing)) {
+                    var response = mvc.perform(get("/api/accounts/{id}/balance", id)).andReturn().getResponse();
+                    assertThat(response.getStatus()).isEqualTo(404);
+                    var body = json.readTree(response.getContentAsString());
+                    assertThat(body.path("code").asText()).isEqualTo("ACCOUNT_NOT_FOUND");
+                    assertThat(body.path("message").asText()).isEqualTo("Compte introuvable");
+                    assertThat(response.getContentAsString()).doesNotContain(id.toString());
+                }
+                assertThat(auditCount(client)).isEqualTo(2);
+            } catch (Exception failure) {
+                throw new AssertionError(failure);
+            }
+        });
+    }
+
+    private static MvcResult openAccountHttp(MockMvc mvc, UUID holder, String key) throws Exception {
+        return mvc.perform(post("/api/accounts").header("Idempotency-Key", key)
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                .content("{\"clientId\":\"" + holder + "\",\"currency\":\"MAD\"}")).andReturn();
+    }
+
+    @Test
+    void closesAndReplaysWithImmutableMetadataAndAnAuditedReason() {
+        UUID id = closureAccount(false, "0", "0");
+        UUID agent = allowClosure();
+        var before = accounts.findById(id).orElseThrow();
+        asAuditActor(agent, "AGENT", () -> {
+            var closed = closeAccount(id, "closure-history-key");
+            assertThat(closeAccount(id, "closure-history-key")).isEqualTo(closed);
+            assertThat(closed.closedBy()).isEqualTo(agent);
+            assertThat(closed.account().accountNumber()).isEqualTo(before.getAccountNumber());
+            assertThat(closed.account().clientId()).isEqualTo(before.getHolderId());
+            assertThat(closed.account().status()).isEqualTo(FundingSourceStatus.CLOSED);
+            assertThat(accounts.findById(id).orElseThrow().getClosedAt()).isEqualTo(closed.closedAt());
+            assertThatThrownBy(() -> bankAccounts.closeAccount(id, AccountClosureReason.BANK_INITIATIVE,
+                    "closure-history-key")).isInstanceOf(IdempotencyConflictException.class);
+            assertClosureRefusal(() -> closeAccount(id, "closure-fresh-key-1"), AccountStatusException.Code.ACCOUNT_CLOSED);
+            assertClosureRefusal(() -> unblock(id, "closure-unblock-key"), AccountStatusException.Code.ACCOUNT_CLOSED);
+        });
+        assertThat(closureSuccessCount(agent)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("""
+                SELECT business_reason_code FROM audit_events WHERE actor_id = ?
+                  AND action = 'ACCOUNT_CLOSURE' AND outcome = 'SUCCESS'
+                """, String.class, agent)).isEqualTo("CUSTOMER_REQUEST");
+        assertThatThrownBy(() -> jdbc.update("DELETE FROM bank_accounts WHERE id = ?", id)).rootCause()
+                .isInstanceOfSatisfying(PSQLException.class, failure -> assertThat(failure.getSQLState()).isEqualTo("42501"));
+        assertFinancialState(id, FundingSourceStatus.CLOSED, "0", "0");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void concurrentClosuresCommitOnce(boolean sameKey) throws Exception {
+        UUID id = closureAccount(false, "0", "0");
+        UUID agent = allowClosure();
+        var pending = new CyclicBarrier(2);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(() -> raceClosure(agent, id, "closure-concurrent-key", pending));
+            var second = workers.submit(() -> raceClosure(agent, id,
+                    sameKey ? "closure-concurrent-key" : "closure-distinct-key", pending));
+            var results = List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS));
+            assertThat(results.stream().filter(ClosedAccount.class::isInstance).count()).isEqualTo(sameKey ? 2L : 1L);
+            if (sameKey) {
+                assertThat(results.getFirst()).isEqualTo(results.getLast());
+            } else {
+                assertThat(results).contains(AccountStatusException.Code.ACCOUNT_CLOSED);
+            }
+        }
+        assertThat(closureSuccessCount(agent)).isEqualTo(1);
+        assertFinancialState(id, FundingSourceStatus.CLOSED, "0", "0");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+        "block,false,0,0,ACCOUNT_BLOCKED,BLOCKED,0,0",
+        "unblock,true,0,0,SUCCESS,CLOSED,0,0",
+        "credit,false,0,0,ACCOUNT_BALANCE_NOT_ZERO,ACTIVE,1,0",
+        "reserve,false,100,0,ACCOUNT_HAS_RESERVATIONS,ACTIVE,100,1",
+        "capture,false,100,100,SUCCESS,CLOSED,0,0",
+        "release,false,100,100,ACCOUNT_BALANCE_NOT_ZERO,ACTIVE,100,0"
+    })
+    void closureWaitsForRootLockAndUsesStateCommittedByOtherOperations(
+            String operation, boolean initiallyBlocked, String booked, String reserved, String expected,
+            FundingSourceStatus finalStatus, String finalBooked, String finalReserved) throws Exception {
+        UUID id = closureAccount(initiallyBlocked, booked, reserved);
+        UUID agent = allowClosure();
+        var transaction = new TransactionTemplate(transactionManager);
+        var locked = new CompletableFuture<Integer>();
+        var finish = new CountDownLatch(1);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(() -> transaction.executeWithoutResult(status -> {
+                var source = fundingSources.findByIdForUpdate(id).orElseThrow();
+                locked.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                awaitBankAccountLatch(finish);
+                switch (operation) {
+                    case "block" -> source.block();
+                    case "unblock" -> source.unblock();
+                    case "credit" -> source.credit(BigDecimal.ONE);
+                    case "reserve" -> source.reserve(BigDecimal.ONE);
+                    case "capture" -> source.capture(new BigDecimal("100"));
+                    case "release" -> source.release(new BigDecimal("100"));
+                    default -> throw new AssertionError(operation);
+                }
+            }));
+            try {
+                int blocker = locked.get(8, TimeUnit.SECONDS);
+                var second = workers.submit(() -> raceClosure(agent, id, "closure-wait-root", new CyclicBarrier(1)));
+                awaitBlockedStatusQuery(blocker);
+                finish.countDown();
+                first.get(10, TimeUnit.SECONDS);
+                Object outcome = second.get(10, TimeUnit.SECONDS);
+                if ("SUCCESS".equals(expected)) {
+                    assertThat(outcome).isInstanceOf(ClosedAccount.class);
+                } else {
+                    assertThat(outcome).isEqualTo(AccountStatusException.Code.valueOf(expected));
+                }
+            } finally {
+                finish.countDown();
+            }
+        }
+        assertFinancialState(id, finalStatus, finalBooked, finalReserved);
+        assertThat(closureSuccessCount(agent)).isEqualTo("SUCCESS".equals(expected) ? 1 : 0);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"audit_events", "idempotency_records"})
+    void closureRollsBackStatusMetadataAndAuditWhenAnAtomicInsertFails(String table) throws SQLException {
+        UUID id = closureAccount(false, "0", "0");
+        UUID agent = allowClosure();
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var statement = connection.createStatement()) {
+            statement.execute("REVOKE INSERT ON " + table + " FROM issuer_core_app");
+            try {
+                asAuditActor(agent, "AGENT", () -> assertClosureRefusal(() -> closeAccount(id, "closure-rollback-key"),
+                        AccountStatusException.Code.ACCOUNT_OPERATION_UNAVAILABLE));
+            } finally {
+                statement.execute("GRANT INSERT ON " + table + " TO issuer_core_app");
+            }
+        }
+        var account = accounts.findById(id).orElseThrow();
+        assertThat(account.isActive()).isTrue();
+        assertThat(account.getClosedAt()).isNull();
+        assertThat(account.getClosedBy()).isNull();
+        assertThat(closureSuccessCount(agent)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE actor_id = ?", Integer.class,
+                agent.toString())).isZero();
+    }
+
+    private UUID allowClosure() {
+        UUID agent = allowStatusChanges();
+        when(pendingOperations.checkPendingOperations(any())).thenReturn(ClosureCheckResult.CLEAR);
+        when(linkedCards.checkLinkedCards(any())).thenReturn(ClosureCheckResult.CLEAR);
+        return agent;
+    }
+
+    private UUID closureAccount(boolean blocked, String booked, String reserved) {
+        return new TransactionTemplate(transactionManager).execute(status -> {
+            var account = new BankAccount(UUID.randomUUID(), numbers.nextAccountNumber(), UUID.randomUUID(), NOW);
+            if (!"0".equals(booked)) {
+                account.credit(new BigDecimal(booked));
+            }
+            if (!"0".equals(reserved)) {
+                account.reserve(new BigDecimal(reserved));
+            }
+            if (blocked) {
+                account.block();
+            }
+            return accounts.save(account).getId();
+        });
+    }
+
+    private ClosedAccount closeAccount(UUID id, String key) {
+        return bankAccounts.closeAccount(id, AccountClosureReason.CUSTOMER_REQUEST, key);
+    }
+
+    private Object raceClosure(UUID agent, UUID id, String key, CyclicBarrier barrier) {
+        var result = new java.util.concurrent.atomic.AtomicReference<>();
+        asAuditActor(agent, "AGENT", () -> {
+            await(barrier);
+            try {
+                result.set(closeAccount(id, key));
+            } catch (AccountStatusException failure) {
+                result.set(failure.code());
+            }
+        });
+        return result.get();
+    }
+
+    private static void assertClosureRefusal(Runnable call, AccountStatusException.Code expected) {
+        assertThatThrownBy(call::run).isInstanceOfSatisfying(AccountStatusException.class,
+                failure -> assertThat(failure.code()).isEqualTo(expected));
+    }
+
+    private int closureSuccessCount(UUID agent) {
+        return jdbc.queryForObject("""
+                SELECT count(*) FROM audit_events WHERE actor_id = ?
+                AND action = 'ACCOUNT_CLOSURE' AND outcome = 'SUCCESS'
+                """, Integer.class, agent);
+    }
+
+    @Test
+    void v13PreservesHistoricalReasonsAndMaintainsAuditPermissions() throws SQLException {
+        String schema = "audit_v13_" + UUID.randomUUID().toString().replace("-", "");
+        var migrations = org.flywaydb.core.Flyway.configure()
+                .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
+                .schemas(schema).defaultSchema(schema)
+                .locations("classpath:db/migration", "classpath:db/postgresql");
+        migrations.target("12").load().migrate();
+        String table = schema + ".audit_events";
+        UUID historicalClosure = UUID.randomUUID();
+        UUID historicalBlock = UUID.randomUUID();
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var insert = connection.prepareStatement("""
+                     INSERT INTO %s (id, actor_id, actor_role, action, resource_type, resource_id,
+                                     occurred_at, outcome, business_reason_code)
+                     VALUES (?, ?, 'AGENT', ?, 'BANK_ACCOUNT', ?, CURRENT_TIMESTAMP, 'SUCCESS', ?)
+                     """.formatted(table))) {
+            UUID actor = UUID.randomUUID();
+            UUID resource = UUID.randomUUID();
+            insert.setObject(1, historicalClosure);
+            insert.setObject(2, actor);
+            insert.setString(3, "ACCOUNT_CLOSURE");
+            insert.setObject(4, resource);
+            insert.setString(5, null);
+            assertThat(insert.executeUpdate()).isEqualTo(1);
+            insert.setObject(1, historicalBlock);
+            insert.setString(3, "ACCOUNT_BLOCKING");
+            insert.setString(5, "OPERATIONAL_REVIEW");
+            assertThat(insert.executeUpdate()).isEqualTo(1);
+
+            assertThat(migrations.target("13").load().migrate().migrationsExecuted).isEqualTo(1);
+            try (var check = connection.prepareStatement("SELECT business_reason_code FROM " + table + " WHERE id = ?")) {
+                check.setObject(1, historicalClosure);
+                try (var result = check.executeQuery()) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getString(1)).isNull();
+                }
+                check.setObject(1, historicalBlock);
+                try (var result = check.executeQuery()) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getString(1)).isEqualTo("OPERATIONAL_REVIEW");
+                }
+            }
+            insert.setObject(1, UUID.randomUUID());
+            insert.setString(3, "ACCOUNT_CLOSURE");
+            insert.setString(5, "CUSTOMER_REQUEST");
+            assertThat(insert.executeUpdate()).isEqualTo(1);
+            insert.setObject(1, UUID.randomUUID());
+            insert.setString(3, "ACCOUNT_UNBLOCKING");
+            assertThatThrownBy(insert::executeUpdate).isInstanceOfSatisfying(PSQLException.class,
+                    failure -> assertThat(failure.getSQLState()).isEqualTo("23514"));
+        }
+        assertThat(jdbc.queryForObject("""
+                SELECT has_table_privilege(current_user, c.oid, 'SELECT')
+                   AND has_table_privilege(current_user, c.oid, 'INSERT')
+                   AND NOT has_table_privilege(current_user, c.oid, 'UPDATE')
+                   AND NOT has_table_privilege(current_user, c.oid, 'DELETE')
+                   AND NOT has_table_privilege(current_user, c.oid, 'TRUNCATE')
+                FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = ? AND c.relname = 'audit_events'
+                """, Boolean.class, schema)).isTrue();
+    }
+
+    @Test
+    void statusHttpReturnsHistoricalSuccessAndMapsBusinessRefusals() {
+        UUID id = createStatusAccount(false);
+        UUID closed = new TransactionTemplate(transactionManager).execute(status -> {
+            var account = new BankAccount(UUID.randomUUID(), numbers.nextAccountNumber(), UUID.randomUUID(), NOW);
+            account.close(UUID.randomUUID(), NOW);
+            return accounts.save(account).getId();
+        });
+        UUID agent = allowStatusChanges();
+        var mvc = accountMvc();
+        asAuditActor(agent, "AGENT", () -> {
+            statusHttp(mvc, id, "block", "http-block-original", "OPERATIONAL_REVIEW", 200, "BLOCKED");
+            statusHttp(mvc, id, "block", "http-block-distinct", "OPERATIONAL_REVIEW", 409, "ACCOUNT_ALREADY_BLOCKED");
+            statusHttp(mvc, id, "unblock", "http-unblock-original", "REVIEW_COMPLETED", 200, "ACTIVE");
+            statusHttp(mvc, id, "block", "http-block-original", "OPERATIONAL_REVIEW", 200, "BLOCKED");
+            statusHttp(mvc, id, "block", "http-block-original", "SUSPECTED_ACCOUNT_MISUSE", 409, "IDEMPOTENCY_CONFLICT");
+            statusHttp(mvc, id, "unblock", "http-unblock-distinct", "REVIEW_COMPLETED", 409, "ACCOUNT_ALREADY_ACTIVE");
+            statusHttp(mvc, closed, "block", "http-block-closed", "OPERATIONAL_REVIEW", 409, "ACCOUNT_CLOSED");
+            statusHttp(mvc, closed, "unblock", "http-unblock-closed", "REVIEW_COMPLETED", 409, "ACCOUNT_CLOSED");
+            statusHttp(mvc, UUID.randomUUID(), "block", "http-missing-account", "OPERATIONAL_REVIEW", 404, "ACCOUNT_NOT_FOUND");
+        });
+        assertFinancialState(id, FundingSourceStatus.ACTIVE, "1000", "100");
+        assertThat(statusSuccesses(agent)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE actor_id = ?", Integer.class,
+                agent.toString())).isEqualTo(2);
+    }
+
+    private static void statusHttp(MockMvc mvc, UUID id, String action, String key, String reason,
+                                   int httpStatus, String value) {
+        try {
+            var result = mvc.perform(patch("/api/accounts/{id}/{action}", id, action)
+                    .header("Idempotency-Key", key).contentType("application/json")
+                    .content("{\"reason\":\"" + reason + "\"}")).andExpect(status().is(httpStatus));
+            if (httpStatus == 200) {
+                result.andExpect(jsonPath("$.accountId").value(id.toString()))
+                        .andExpect(jsonPath("$.status").value(value))
+                        .andExpect(jsonPath("$.length()").value(2));
+            } else {
+                result.andExpect(jsonPath("$.code").value(value))
+                        .andExpect(jsonPath("$.timestamp").isString());
+            }
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    @Test
+    void replaysHistoricalBlockAfterUnblockingWithoutChangingTheAccount() {
+        UUID account = createStatusAccount(false);
+        UUID agent = allowStatusChanges();
+        asAuditActor(agent, "AGENT", () -> {
+            assertThat(block(account, "historical-block-key").status()).isEqualTo(FundingSourceStatus.BLOCKED);
+            assertThat(unblock(account, "historical-unblock-key").status()).isEqualTo(FundingSourceStatus.ACTIVE);
+            assertThat(block(account, "historical-block-key").status()).isEqualTo(FundingSourceStatus.BLOCKED);
+            assertThatThrownBy(() -> bankAccounts.blockAccount(account, AccountBlockReason.SUSPECTED_ACCOUNT_MISUSE,
+                    "historical-block-key")).isInstanceOf(IdempotencyConflictException.class);
+            assertThatThrownBy(() -> unblock(account, "fresh-unblock-key")).isInstanceOfSatisfying(
+                    AccountStatusException.class, error -> assertThat(error.code())
+                            .isEqualTo(AccountStatusException.Code.ACCOUNT_ALREADY_ACTIVE));
+        });
+        assertFinancialState(account, FundingSourceStatus.ACTIVE, "1000", "100");
+        assertThat(jdbc.queryForList("""
+                SELECT business_reason_code FROM audit_events WHERE actor_id = ? AND outcome = 'SUCCESS'
+                """, String.class, agent)).containsExactlyInAnyOrder("OPERATIONAL_REVIEW", "REVIEW_COMPLETED");
+        assertThat(statusSuccesses(agent)).isEqualTo(2);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,true", "false,false", "true,true", "true,false"})
+    void serializesConcurrentEquivalentOrDistinctStatusRequests(boolean unblock, boolean sameKey) throws Exception {
+        UUID id = createStatusAccount(unblock);
+        UUID agent = allowStatusChanges();
+        var pending = new CyclicBarrier(2);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var a = workers.submit(() -> raceStatus(agent, id, unblock, "concurrent-status-key", pending));
+            var b = workers.submit(() -> raceStatus(agent, id, unblock,
+                    sameKey ? "concurrent-status-key" : "distinct-status-key", pending));
+            var outcomes = List.of(a.get(15, TimeUnit.SECONDS), b.get(15, TimeUnit.SECONDS));
+            assertThat(outcomes.stream().filter(AccountStatusChange.class::isInstance).count())
+                    .isEqualTo(sameKey ? 2L : 1L);
+            if (!sameKey) {
+                assertThat(outcomes).anyMatch(outcome -> outcome == (unblock
+                        ? AccountStatusException.Code.ACCOUNT_ALREADY_ACTIVE
+                        : AccountStatusException.Code.ACCOUNT_ALREADY_BLOCKED));
+            }
+        }
+        assertThat(statusSuccesses(agent)).isEqualTo(1);
+        assertFinancialState(id, unblock ? FundingSourceStatus.ACTIVE : FundingSourceStatus.BLOCKED, "1000", "100");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"reserve", "capture", "release", "unblock"})
+    void statusOperationWaitsForTheRootLockAndObservesThePriorChange(String operation) throws Exception {
+        UUID id = createStatusAccount(false);
+        UUID agent = allowStatusChanges();
+        var transaction = new TransactionTemplate(transactionManager);
+        var locked = new CompletableFuture<Integer>();
+        var finish = new CountDownLatch(1);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(() -> transaction.executeWithoutResult(status -> {
+                var source = fundingSources.findByIdForUpdate(id).orElseThrow();
+                locked.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                awaitBankAccountLatch(finish);
+                switch (operation) {
+                    case "reserve" -> source.reserve(new BigDecimal("200"));
+                    case "capture" -> source.capture(new BigDecimal("40"));
+                    case "release" -> source.release(new BigDecimal("40"));
+                    case "unblock" -> source.block();
+                    default -> throw new AssertionError(operation);
+                }
+            }));
+            try {
+                int blocker = locked.get(8, TimeUnit.SECONDS);
+                var second = workers.submit(() -> raceStatus(agent, id, operation.equals("unblock"),
+                        "wait-for-account-root", new CyclicBarrier(1)));
+                awaitBlockedStatusQuery(blocker);
+                finish.countDown();
+                first.get(10, TimeUnit.SECONDS);
+                assertThat(second.get(10, TimeUnit.SECONDS)).isInstanceOf(AccountStatusChange.class);
+            } finally {
+                finish.countDown();
+            }
+        }
+        switch (operation) {
+            case "reserve" -> assertFinancialState(id, FundingSourceStatus.BLOCKED, "1000", "300");
+            case "capture" -> assertFinancialState(id, FundingSourceStatus.BLOCKED, "960", "60");
+            case "release" -> assertFinancialState(id, FundingSourceStatus.BLOCKED, "1000", "60");
+            case "unblock" -> assertFinancialState(id, FundingSourceStatus.ACTIVE, "1000", "100");
+            default -> throw new AssertionError(operation);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"reserve", "capture", "release"})
+    void financialOperationWaitsForBlockAndAppliesBlockedRules(String operation) throws Exception {
+        UUID id = createStatusAccount(false);
+        var transaction = new TransactionTemplate(transactionManager);
+        var locked = new CompletableFuture<Integer>();
+        var finish = new CountDownLatch(1);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(() -> transaction.executeWithoutResult(status -> {
+                fundingSources.findByIdForUpdate(id).orElseThrow().block();
+                locked.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                awaitBankAccountLatch(finish);
+            }));
+            try {
+                int blocker = locked.get(8, TimeUnit.SECONDS);
+                var second = workers.submit(() -> transaction.executeWithoutResult(status -> {
+                    var source = fundingSources.findByIdForUpdate(id).orElseThrow();
+                    assertThat(source.getStatus()).isEqualTo(FundingSourceStatus.BLOCKED);
+                    switch (operation) {
+                        case "reserve" -> assertThatThrownBy(() -> source.reserve(BigDecimal.ONE))
+                                .isInstanceOf(IllegalStateException.class);
+                        case "capture" -> source.capture(new BigDecimal("40"));
+                        case "release" -> source.release(new BigDecimal("40"));
+                        default -> throw new AssertionError(operation);
+                    }
+                }));
+                awaitBlockedStatusQuery(blocker);
+                finish.countDown();
+                first.get(10, TimeUnit.SECONDS);
+                second.get(10, TimeUnit.SECONDS);
+            } finally {
+                finish.countDown();
+            }
+        }
+        assertFinancialState(id, FundingSourceStatus.BLOCKED, operation.equals("capture") ? "960" : "1000",
+                operation.equals("reserve") ? "100" : "60");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"audit_events", "idempotency_records"})
+    void rollsBackBlockWhenAnAtomicWriteFails(String table, CapturedOutput output) throws SQLException {
+        UUID id = createStatusAccount(false);
+        UUID agent = allowStatusChanges();
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var statement = connection.createStatement()) {
+            statement.execute("REVOKE INSERT ON " + table + " FROM issuer_core_app");
+            try {
+                var mvc = accountMvc();
+                asAuditActor(agent, "AGENT", () -> statusHttp(mvc, id, "block", "status-rollback-key",
+                        "OPERATIONAL_REVIEW", 503, "ACCOUNT_OPERATION_UNAVAILABLE"));
+            } finally {
+                statement.execute("GRANT INSERT ON " + table + " TO issuer_core_app");
+            }
+        }
+        assertFinancialState(id, FundingSourceStatus.ACTIVE, "1000", "100");
+        assertThat(statusSuccesses(agent)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE actor_id = ?", Integer.class,
+                agent.toString())).isZero();
+        assertThat(output.getAll()).doesNotContain("fictional-bearer", "status-rollback-key", "permission denied");
+    }
+
+    private UUID createStatusAccount(boolean blocked) {
+        return new TransactionTemplate(transactionManager).execute(status -> {
+            var account = new BankAccount(UUID.randomUUID(), numbers.nextAccountNumber(), UUID.randomUUID(), NOW);
+            account.credit(new BigDecimal("1000"));
+            account.reserve(new BigDecimal("100"));
+            if (blocked) {
+                account.block();
+            }
+            return accounts.save(account).getId();
+        });
+    }
+
+    private UUID allowStatusChanges() {
+        UUID agent = UUID.randomUUID();
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(agent, "AGENT")));
+        return agent;
+    }
+
+    private AccountStatusChange block(UUID id, String key) {
+        return bankAccounts.blockAccount(id, AccountBlockReason.OPERATIONAL_REVIEW, key);
+    }
+
+    private AccountStatusChange unblock(UUID id, String key) {
+        return bankAccounts.unblockAccount(id, AccountUnblockReason.REVIEW_COMPLETED, key);
+    }
+
+    private Object raceStatus(UUID agent, UUID id, boolean unblock, String key, CyclicBarrier pending) {
+        var previous = new java.util.concurrent.atomic.AtomicReference<>();
+        asAuditActor(agent, "AGENT", () -> {
+            await(pending);
+            try {
+                previous.set(unblock ? unblock(id, key) : block(id, key));
+            } catch (AccountStatusException failure) {
+                previous.set(failure.code());
+            }
+        });
+        return previous.get();
+    }
+
+    private void awaitBlockedStatusQuery(int blocker) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(7);
+        do {
+            if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid))
+                        AND lower(query) LIKE '%select id from funding_sources%for update%'
+                    )
+                    """, Boolean.class, blocker))) {
+                return;
+            }
+            Thread.sleep(20);
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("Expected an independent connection waiting on the root lock");
+    }
+
+    private int statusSuccesses(UUID agent) {
+        return jdbc.queryForObject("""
+                SELECT count(*) FROM audit_events WHERE actor_id = ? AND outcome = 'SUCCESS'
+                AND action IN ('ACCOUNT_BLOCKING', 'ACCOUNT_UNBLOCKING')
+                """, Integer.class, agent);
+    }
+
+    private void assertFinancialState(UUID id, FundingSourceStatus status, String booked, String reserved) {
+        var account = accounts.findById(id).orElseThrow();
+        assertThat(account.getStatus()).isEqualTo(status);
+        assertThat(account.getBookedBalance()).isEqualByComparingTo(booked);
+        assertThat(account.getReservedAmount()).isEqualByComparingTo(reserved);
+    }
+
+    @Test
+    void accountConsultationsEnforceOwnershipAndCommitAuditBeforeReturning() {
+        UUID agent = UUID.randomUUID();
+        UUID holder = verifiedOpeningClient(agent);
+        UUID otherClient = UUID.randomUUID();
+        allowOpening(agent, holder);
+        var opened = new java.util.concurrent.atomic.AtomicReference<BankAccountService.OpenedAccount>();
+        asAuditActor(agent, "AGENT", () -> opened.set(bankAccounts.openAccount(holder, "audit-view-opening-key")));
+        UUID id = opened.get().id();
+        Long version = accounts.findById(id).orElseThrow().getVersion();
+        int idempotencyCount = jdbc.queryForObject("SELECT count(*) FROM idempotency_records", Integer.class);
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(holder, "CLIENT")));
+        asAuditActor(holder, "CLIENT", () -> {
+            assertThat(bankAccounts.getMyAccounts()).extracting(AccountView::id).containsExactly(id);
+            assertThat(bankAccounts.getAccount(id).clientId()).isEqualTo(holder);
+            assertThat(bankAccounts.getBalance(id).availableBalance()).isZero();
+        });
+        assertThat(auditCount(holder)).isZero();
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(otherClient, "CLIENT")));
+        asAuditActor(otherClient, "CLIENT", () -> {
+            assertThat(bankAccounts.getMyAccounts()).isEmpty();
+            assertThatThrownBy(() -> bankAccounts.getBalance(id)).isInstanceOfSatisfying(
+                    BankAccountReadException.class, error -> assertThat(error.getStatusCode().value()).isEqualTo(404));
+        });
+        assertThat(jdbc.queryForObject("SELECT outcome FROM audit_events WHERE actor_id = ?", String.class, otherClient))
+                .isEqualTo("REJECTED");
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(agent, "AGENT")));
+        when(openingAccess.findTarget(holder)).thenReturn(Optional.of(new AccountOpeningAccess.Target("CLIENT", "BLOCKED")));
+        asAuditActor(agent, "AGENT", () -> {
+            assertThat(bankAccounts.getClientAccounts(holder)).extracting(AccountView::id).containsExactly(id);
+            assertThat(bankAccounts.getAccount(id).id()).isEqualTo(id);
+            assertThat(bankAccounts.getBalance(id).accountId()).isEqualTo(id);
+            assertThat(jdbc.queryForList("SELECT action FROM audit_events WHERE actor_id = ?", String.class, agent))
+                    .containsExactlyInAnyOrder("ACCOUNT_OPENING", "ACCOUNT_LIST_VIEW", "ACCOUNT_VIEW", "ACCOUNT_BALANCE_VIEW");
+        });
+        assertThat(accounts.findById(id).orElseThrow().getVersion()).isEqualTo(version);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records", Integer.class))
+                .isEqualTo(idempotencyCount);
+        assertThat(jdbc.queryForList("""
+                SELECT transaction_id FROM audit_events WHERE actor_id = ? AND action <> 'ACCOUNT_OPENING'
+                """, String.class, agent)).containsOnlyNulls();
+    }
+
+    @Test
+    void agentConsultationFailsClosedAndDoesNotLeakTheAuditError(CapturedOutput output) throws SQLException {
+        UUID agent = UUID.randomUUID();
+        UUID id = createFundedAccount(new TransactionTemplate(transactionManager));
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(agent, "AGENT")));
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var statement = connection.createStatement()) {
+            statement.execute("REVOKE INSERT ON audit_events FROM issuer_core_app");
+            try {
+                asAuditActor(agent, "AGENT", () -> assertThatThrownBy(() -> bankAccounts.getBalance(id))
+                        .isInstanceOfSatisfying(BankAccountReadException.class, error -> {
+                            assertThat(error.getStatusCode().value()).isEqualTo(503);
+                            assertThat(error.getCause()).isNull();
+                        }));
+            } finally {
+                statement.execute("GRANT INSERT ON audit_events TO issuer_core_app");
+            }
+        }
+        assertThat(output.getAll()).contains("Consultation audit could not be recorded")
+                .doesNotContain("permission denied for table audit_events", "fictional-bearer");
+        assertThat(auditCount(agent)).isZero();
+    }
+
+    @Test
+    void v11PreservesExistingAuditEventsAndApplicationPrivileges() throws SQLException {
+        String schema = "audit_upgrade_" + UUID.randomUUID().toString().replace("-", "");
+        var migrations = org.flywaydb.core.Flyway.configure()
+                .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
+                .schemas(schema).defaultSchema(schema)
+                .locations("classpath:db/migration", "classpath:db/postgresql");
+        migrations.target("10").load().migrate();
+        UUID oldId = UUID.randomUUID();
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var insert = connection.prepareStatement("""
+                     INSERT INTO %s.audit_events
+                         (id, actor_id, actor_role, action, resource_type, resource_id, occurred_at, outcome)
+                     VALUES (?, ?, 'AGENT', 'ACCOUNT_OPENING', 'BANK_ACCOUNT', ?, CURRENT_TIMESTAMP, 'SUCCESS')
+                     """.formatted(schema))) {
+            insert.setObject(1, oldId);
+            insert.setObject(2, UUID.randomUUID());
+            insert.setObject(3, UUID.randomUUID());
+            assertThat(insert.executeUpdate()).isEqualTo(1);
+        }
+        assertThat(migrations.target("11").load().migrate().migrationsExecuted).isEqualTo(1);
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var query = connection.prepareStatement(
+                     "SELECT action, outcome FROM " + schema + ".audit_events WHERE id = ?")) {
+            query.setObject(1, oldId);
+            try (var results = query.executeQuery()) {
+                assertThat(results.next()).isTrue();
+                assertThat(results.getString("action")).isEqualTo("ACCOUNT_OPENING");
+                assertThat(results.getString("outcome")).isEqualTo("SUCCESS");
+            }
+        }
+        assertThat(jdbc.queryForObject("""
+                SELECT has_table_privilege(current_user, c.oid, 'SELECT')
+                   AND has_table_privilege(current_user, c.oid, 'INSERT')
+                   AND NOT has_table_privilege(current_user, c.oid, 'UPDATE')
+                   AND NOT has_table_privilege(current_user, c.oid, 'DELETE')
+                   AND NOT has_table_privilege(current_user, c.oid, 'TRUNCATE')
+                FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = ? AND c.relname = 'audit_events'
+                """, Boolean.class, schema)).isTrue();
+    }
+
+    @Test
+    void v12KeepsHistoricalBlocksAndConstrainsNewBusinessReasonValues() throws SQLException {
+        String schema = "audit_v12_" + UUID.randomUUID().toString().replace("-", "");
+        var migrations = org.flywaydb.core.Flyway.configure()
+                .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
+                .schemas(schema).defaultSchema(schema)
+                .locations("classpath:db/migration", "classpath:db/postgresql");
+        migrations.target("11").load().migrate();
+        UUID id = UUID.randomUUID();
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+            try (var insert = connection.prepareStatement("""
+                    INSERT INTO %s.audit_events
+                        (id, actor_id, actor_role, action, resource_type, resource_id, occurred_at, outcome)
+                    VALUES (?, ?, 'AGENT', 'ACCOUNT_BLOCKING', 'BANK_ACCOUNT', ?, CURRENT_TIMESTAMP, 'SUCCESS')
+                    """.formatted(schema))) {
+                insert.setObject(1, id);
+                insert.setObject(2, UUID.randomUUID());
+                insert.setObject(3, UUID.randomUUID());
+                assertThat(insert.executeUpdate()).isEqualTo(1);
+            }
+            assertThat(migrations.target("12").load().migrate().migrationsExecuted).isEqualTo(1);
+            try (var statement = connection.createStatement();
+                 var result = statement.executeQuery("SELECT action, business_reason_code FROM " + schema + ".audit_events")) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getString(1)).isEqualTo("ACCOUNT_BLOCKING");
+                assertThat(result.getString(2)).isNull();
+            }
+            try (var update = connection.prepareStatement("UPDATE " + schema
+                    + ".audit_events SET business_reason_code = 'REVIEW_COMPLETED' WHERE id = ?")) {
+                update.setObject(1, id);
+                assertThatThrownBy(update::executeUpdate).isInstanceOfSatisfying(PSQLException.class,
+                        failure -> assertThat(failure.getSQLState()).isEqualTo("23514"));
+            }
+        }
+        assertThat(jdbc.queryForObject("""
+                SELECT has_table_privilege(current_user, c.oid, 'SELECT')
+                   AND has_table_privilege(current_user, c.oid, 'INSERT')
+                   AND NOT has_table_privilege(current_user, c.oid, 'UPDATE')
+                   AND NOT has_table_privilege(current_user, c.oid, 'DELETE')
+                   AND NOT has_table_privilege(current_user, c.oid, 'TRUNCATE')
+                FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = ? AND c.relname = 'audit_events'
+                """, Boolean.class, schema)).isTrue();
+    }
+
+    @Test
+    void pagedConsultationKeepsOneSnapshotDuringAConcurrentOpening() {
+        UUID agent = UUID.randomUUID();
+        UUID holder = verifiedOpeningClient(agent);
+        allowOpening(agent, holder);
+        jdbc.update("""
+                INSERT INTO funding_sources (id, holder_id, booked_balance, reserved_amount, currency, status, version)
+                SELECT gen_random_uuid(), ?, 0, 0, 'MAD', 'ACTIVE', 0 FROM generate_series(1, 101)
+                """, holder);
+        jdbc.update("""
+                INSERT INTO bank_accounts (id, account_number, opened_by, opened_at)
+                SELECT id, 'CPT-' || (900000000000 + row_number() OVER (ORDER BY id))::text, ?, ?
+                FROM funding_sources WHERE holder_id = ?
+                """, agent, java.sql.Timestamp.from(NOW), holder);
+        var observedRepository = mock(BankAccountRepository.class, AdditionalAnswers.delegatesTo(accounts));
+        var newAccount = new java.util.concurrent.atomic.AtomicReference<UUID>();
+        doAnswer(call -> {
+            org.springframework.data.domain.Pageable page = call.getArgument(1);
+            var result = accounts.findByHolderIdOrderByOpenedAtDescIdAsc(holder, page);
+            if (page.getPageNumber() == 0) {
+                assertThat(jdbc.queryForObject("SHOW transaction_isolation", String.class)).isEqualTo("repeatable read");
+                assertThat(jdbc.queryForObject("SHOW transaction_read_only", String.class)).isEqualTo("on");
+                try (var worker = Executors.newSingleThreadExecutor()) {
+                    worker.submit(() -> asAuditActor(agent, "AGENT", () -> newAccount.set(
+                            bankAccounts.openAccount(holder, "concurrent-list-opening-key").id())))
+                            .get(12, TimeUnit.SECONDS);
+                }
+            }
+            return result;
+        }).when(observedRepository).findByHolderIdOrderByOpenedAtDescIdAsc(
+                org.mockito.ArgumentMatchers.eq(holder), any());
+        var consultation = new BankAccountConsultation(openingAccess, observedRepository, auditWriter, transactionManager);
+        var service = new BankAccountService(openingAccess, repository, accounts, numbers, idempotency, auditWriter,
+                Clock.systemUTC(), consultation, mock(BankAccountStatusOperations.class), mock(BankAccountClosure.class));
+        asAuditActor(agent, "AGENT", () -> {
+            var snapshot = service.getClientAccounts(holder).stream().map(AccountView::id).toList();
+            assertThat(snapshot).hasSize(101).doesNotHaveDuplicates().doesNotContain(newAccount.get());
+            assertThat(bankAccounts.getClientAccounts(holder)).hasSize(102)
+                    .first().extracting(AccountView::id).isEqualTo(newAccount.get());
+            assertThat(snapshot).containsExactlyElementsOf(jdbc.queryForList("""
+                    SELECT a.id FROM bank_accounts a JOIN funding_sources f ON a.id = f.id
+                    WHERE f.holder_id = ? AND a.id <> ? ORDER BY a.opened_at DESC, a.id ASC
+                    """, UUID.class, holder, newAccount.get()));
+        });
+    }
+
+    @Test
+    void realOpeningReplaysTheOriginalResultAfterClientBlockingAndAccountClosure() {
+        UUID agent = UUID.randomUUID();
+        UUID client = verifiedOpeningClient(agent);
+        allowOpening(agent, client);
+        asAuditActor(agent, "AGENT", () -> {
+            var opened = bankAccounts.openAccount(client, "opening-replay-key");
+            var another = bankAccounts.openAccount(client, "opening-second-key");
+            assertThat(another.accountNumber()).isNotEqualTo(opened.accountNumber());
+            assertThat(opened.bookedBalance()).isZero();
+            assertThat(opened.reservedAmount()).isZero();
+            assertThat(opened.currency().getCurrencyCode()).isEqualTo("MAD");
+            new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                var account = accounts.findById(opened.id()).orElseThrow();
+                assertThat(account.getOpenedBy()).isEqualTo(agent);
+                assertThat(account.getOpenedAt()).isEqualTo(opened.openedAt());
+                account.close(agent, opened.openedAt().plusSeconds(1));
+            });
+            when(openingAccess.findTarget(client)).thenReturn(Optional.of(new AccountOpeningAccess.Target("CLIENT", "BLOCKED")));
+            assertThat(bankAccounts.openAccount(client, "opening-replay-key")).isEqualTo(opened);
+            assertThat(accounts.findById(opened.id()).orElseThrow().getStatus()).isEqualTo(FundingSourceStatus.CLOSED);
+            assertThat(openingSuccessCount(agent)).isEqualTo(2);
+            when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(agent, "ADMIN")));
+            assertThatThrownBy(() -> bankAccounts.openAccount(client, "opening-replay-key"))
+                    .isInstanceOf(AccessDeniedException.class);
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void openingScopeSerializesConcurrentRequests(boolean sameClient) throws Exception {
+        UUID agent = UUID.randomUUID();
+        UUID firstClient = verifiedOpeningClient(agent);
+        UUID secondClient = sameClient ? firstClient : verifiedOpeningClient(agent);
+        var ready = new CyclicBarrier(2);
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(agent, "AGENT")));
+        when(openingAccess.findTarget(any())).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            await(ready);
+            return Optional.of(new AccountOpeningAccess.Target("CLIENT", "ACTIVE"));
+        });
+        var mvc = accountMvc();
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(() -> openConcurrently(mvc, agent, firstClient));
+            var second = workers.submit(() -> openConcurrently(mvc, agent, secondClient));
+            var a = first.get(15, TimeUnit.SECONDS).getResponse();
+            var b = second.get(15, TimeUnit.SECONDS).getResponse();
+            if (sameClient) {
+                assertThat(List.of(a.getStatus(), b.getStatus())).containsExactly(201, 201);
+                assertThat(a.getContentAsString()).isEqualTo(b.getContentAsString());
+            } else {
+                assertThat(List.of(a.getStatus(), b.getStatus())).containsExactlyInAnyOrder(201, 409);
+                var refusal = a.getStatus() == 409 ? a : b;
+                assertThat(refusal.getContentAsString()).contains("IDEMPOTENCY_CONFLICT")
+                        .doesNotContain("opening-concurrent-key", "fictional-bearer", "SQL");
+            }
+        }
+        assertThat(openingSuccessCount(agent)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM funding_sources WHERE holder_id IN (?, ?)",
+                Integer.class, firstClient, secondClient)).isEqualTo(1);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"audit_events", "idempotency_records"})
+    void openingRollsBackWhenAnAtomicInsertIsDenied(String table) throws SQLException {
+        UUID agent = UUID.randomUUID();
+        UUID client = verifiedOpeningClient(agent);
+        allowOpening(agent, client);
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var statement = connection.createStatement()) {
+            statement.execute("REVOKE INSERT ON " + table + " FROM issuer_core_app");
+            try {
+                asAuditActor(agent, "AGENT", () -> assertThatThrownBy(
+                        () -> bankAccounts.openAccount(client, "opening-rollback-key")).isInstanceOf(RuntimeException.class));
+            } finally {
+                statement.execute("GRANT INSERT ON " + table + " TO issuer_core_app");
+            }
+        }
+        assertThat(openingSuccessCount(agent)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM funding_sources WHERE holder_id = ?", Integer.class, client))
+                .isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE actor_id = ?",
+                Integer.class, agent.toString())).isZero();
+    }
+
+    private MvcResult openConcurrently(MockMvc mvc, UUID agent, UUID client) throws Exception {
+        var context = SecurityContextHolder.createEmptyContext();
+        context.setAuthentication(UsernamePasswordAuthenticationToken.authenticated(
+                new UserProfile(agent, "AGENT"), "fictional-bearer", List.of()));
+        SecurityContextHolder.setContext(context);
+        try {
+            return openAccountHttp(mvc, client, "opening-concurrent-key");
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    private UUID verifiedOpeningClient(UUID agent) {
+        UUID client = UUID.randomUUID();
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            var identity = new IdentityVerification(client);
+            identity.approve(agent, NOW);
+            repository.saveAndFlush(identity);
+        });
+        return client;
+    }
+
+    private void allowOpening(UUID agent, UUID client) {
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(agent, "AGENT")));
+        when(openingAccess.findTarget(client)).thenReturn(Optional.of(new AccountOpeningAccess.Target("CLIENT", "ACTIVE")));
+    }
+
+    private int openingSuccessCount(UUID agent) {
+        return jdbc.queryForObject("SELECT count(*) FROM audit_events WHERE actor_id = ? AND outcome = 'SUCCESS'",
+                Integer.class, agent);
+    }
+
+    @Test
     void rollsBackSuccessWithTheBusinessMutationAndRecordsTheFailureAfterwards() {
         var transaction = new TransactionTemplate(transactionManager);
         UUID id = createFundedAccount(transaction);
         UUID agent = UUID.randomUUID();
         asAuditActor(agent, "AGENT", () -> {
-            assertThatThrownBy(() -> auditWriter.recordSuccess(AuditAction.ACCOUNT_BLOCKING, id, null))
+            assertThatThrownBy(() -> auditWriter.recordStatusChange(AuditAction.ACCOUNT_BLOCKING, id,
+                    AuditBusinessReason.OPERATIONAL_REVIEW))
                     .isInstanceOf(org.springframework.transaction.IllegalTransactionStateException.class);
             transaction.executeWithoutResult(status -> {
                 accounts.findById(id).orElseThrow().block();
-                auditWriter.recordSuccess(AuditAction.ACCOUNT_BLOCKING, id, null);
+                auditWriter.recordStatusChange(AuditAction.ACCOUNT_BLOCKING, id, AuditBusinessReason.OPERATIONAL_REVIEW);
                 assertThat(auditWriter.recordFailedAttempt(
                         AuditAction.ACCOUNT_BLOCKING, id, null, AuditReasonCode.TECHNICAL_FAILURE)).isFalse();
                 status.setRollbackOnly();
@@ -222,7 +1153,8 @@ class IdentityVerificationPostgresTests {
                 asAuditActor(UUID.randomUUID(), "AGENT", () ->
                         assertThatThrownBy(() -> transaction.executeWithoutResult(status -> {
                             accounts.findById(id).orElseThrow().block();
-                            auditWriter.recordSuccess(AuditAction.ACCOUNT_BLOCKING, id, null);
+                            auditWriter.recordStatusChange(AuditAction.ACCOUNT_BLOCKING, id,
+                                    AuditBusinessReason.OPERATIONAL_REVIEW);
                         })).isInstanceOf(IllegalStateException.class).hasMessage("Success audit could not be recorded"));
             } finally {
                 statement.execute("GRANT INSERT ON audit_events TO issuer_core_app");

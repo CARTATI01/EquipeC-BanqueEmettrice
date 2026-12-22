@@ -523,6 +523,132 @@ paths:
             schema:
               $ref: '#/components/schemas/Closure'
       x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/accounts/{id}/block:
+    patch:
+      tags:
+      - Comptes
+      summary: Bloquer un compte bancaire
+      operationId: patch_api_accounts__id__block
+      security:
+      - bearerAuth: []
+      description: |
+        Accès réservé à un AGENT authentifié. Une nouvelle demande réussie fait passer le compte
+        de ACTIVE à BLOCKED. Un compte CLOSED ne peut changer de statut. Le déblocage est manuel.
+        La transition ne modifie ni les soldes, ni les réservations, ni le statut du titulaire ou de ses cartes.
+        Les transitions concurrentes sont sérialisées par le verrou du compte. Le changement de statut,
+        l'audit de succès et le résultat d'idempotence sont enregistrés dans la même transaction.
+
+        Fournir exactement une occurrence de l'en-tête Idempotency-Key. La clé est interprétée dans le
+        périmètre agent authentifié + opération + compte. Pour une clé déjà associée à un succès, le même
+        motif restitue le HTTP 200 et le statut historique BLOCKED, même après un déblocage ou un autre
+        changement ultérieur du statut. Aucun changement ni nouvel audit de succès n'est effectué lors
+        du rejeu. Un motif différent dans le même périmètre retourne 409 IDEMPOTENCY_CONFLICT.
+        Les réponses d'erreur ne sont pas mémorisées pour rejeu; une nouvelle évaluation tient compte de
+        l'état courant. Une nouvelle intention utilise une nouvelle clé.
+      parameters:
+      - $ref: '#/components/parameters/AccountStatusAccountId'
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BlockAccountRequest'
+      responses:
+        '200':
+          description: Transition réussie ou rejeu du résultat initial. Le statut retourné est BLOCKED.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountStatusChange'
+              example:
+                accountId: 00000000-0000-4000-8000-000000000001
+                status: BLOCKED
+        '400':
+          $ref: '#/components/responses/AccountStatusInvalidRequest'
+        '401':
+          $ref: '#/components/responses/AccountStatusAuthenticationRequired'
+        '403':
+          $ref: '#/components/responses/AccountStatusAccessDenied'
+        '404':
+          $ref: '#/components/responses/AccountStatusNotFound'
+        '406':
+          $ref: '#/components/responses/AccountStatusNotAcceptable'
+        '409':
+          description: ACCOUNT_ALREADY_BLOCKED (nouvelle demande), ACCOUNT_CLOSED ou IDEMPOTENCY_CONFLICT.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          $ref: '#/components/responses/AccountStatusUnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/AccountStatusInternalError'
+        '503':
+          $ref: '#/components/responses/AccountStatusUnavailable'
+  /api/accounts/{id}/unblock:
+    patch:
+      tags:
+      - Comptes
+      summary: Débloquer un compte bancaire
+      operationId: patch_api_accounts__id__unblock
+      security:
+      - bearerAuth: []
+      description: |
+        Accès réservé à un AGENT authentifié. Une nouvelle demande réussie fait passer le compte
+        de BLOCKED à ACTIVE. Un compte CLOSED ne peut changer de statut. Le déblocage est manuel.
+        La transition ne modifie ni les soldes, ni les réservations, ni le statut du titulaire ou de ses cartes.
+        Les transitions concurrentes sont sérialisées par le verrou du compte. Le changement de statut,
+        l'audit de succès et le résultat d'idempotence sont enregistrés dans la même transaction.
+
+        Fournir exactement une occurrence de l'en-tête Idempotency-Key. La clé est interprétée dans le
+        périmètre agent authentifié + opération + compte. Pour une clé déjà associée à un succès, le même
+        motif restitue le HTTP 200 et le statut historique ACTIVE, même après un blocage ou un autre
+        changement ultérieur du statut. Aucun changement ni nouvel audit de succès n'est effectué lors
+        du rejeu. Un motif différent dans le même périmètre retourne 409 IDEMPOTENCY_CONFLICT.
+        Les réponses d'erreur ne sont pas mémorisées pour rejeu; une nouvelle évaluation tient compte de
+        l'état courant. Une nouvelle intention utilise une nouvelle clé.
+      parameters:
+      - $ref: '#/components/parameters/AccountStatusAccountId'
+      - $ref: '#/components/parameters/ClientIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UnblockAccountRequest'
+      responses:
+        '200':
+          description: Transition réussie ou rejeu du résultat initial. Le statut retourné est ACTIVE.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountStatusChange'
+              example:
+                accountId: 00000000-0000-4000-8000-000000000001
+                status: ACTIVE
+        '400':
+          $ref: '#/components/responses/AccountStatusInvalidRequest'
+        '401':
+          $ref: '#/components/responses/AccountStatusAuthenticationRequired'
+        '403':
+          $ref: '#/components/responses/AccountStatusAccessDenied'
+        '404':
+          $ref: '#/components/responses/AccountStatusNotFound'
+        '406':
+          $ref: '#/components/responses/AccountStatusNotAcceptable'
+        '409':
+          description: ACCOUNT_ALREADY_ACTIVE (nouvelle demande), ACCOUNT_CLOSED ou IDEMPOTENCY_CONFLICT.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          $ref: '#/components/responses/AccountStatusUnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/AccountStatusInternalError'
+        '503':
+          $ref: '#/components/responses/AccountStatusUnavailable'
   /api/cards/classic:
     post:
       tags:
@@ -1996,6 +2122,41 @@ components:
       example:
         clientId: CLIENT001
         currency: MAD
+    BlockAccountRequest:
+      type: object
+      required:
+      - reason
+      properties:
+        reason:
+          type: string
+          enum:
+          - OPERATIONAL_REVIEW
+          - SUSPECTED_ACCOUNT_MISUSE
+    UnblockAccountRequest:
+      type: object
+      required:
+      - reason
+      properties:
+        reason:
+          type: string
+          enum:
+          - REVIEW_COMPLETED
+          - ERRONEOUS_BLOCK_CORRECTED
+    AccountStatusChange:
+      type: object
+      required:
+      - accountId
+      - status
+      properties:
+        accountId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          description: Statut obtenu lors du succès initial, y compris en cas de rejeu.
+          enum:
+          - ACTIVE
+          - BLOCKED
     Balance:
       type: object
       properties:
@@ -2595,7 +2756,65 @@ components:
       - createdAt
       - transactionId
       - transactionStatus
+  responses:
+    AccountStatusInvalidRequest:
+      description: INVALID_REQUEST. UUID, motif, corps ou clé d’idempotence manquant ou invalide.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    AccountStatusAuthenticationRequired:
+      description: AUTHENTICATION_REQUIRED. Bearer absent ou invalide.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    AccountStatusAccessDenied:
+      description: ACCESS_DENIED. L’appelant ne dispose pas de l’accès AGENT.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    AccountStatusNotFound:
+      description: ACCOUNT_NOT_FOUND. Aucun compte bancaire ne correspond à cet UUID.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    AccountStatusNotAcceptable:
+      description: NOT_ACCEPTABLE. L’en-tête Accept ne permet pas une réponse JSON.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    AccountStatusUnsupportedMediaType:
+      description: UNSUPPORTED_MEDIA_TYPE. Le corps de la demande doit être en JSON.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    AccountStatusInternalError:
+      description: INTERNAL_ERROR. Erreur imprévue avec réponse générique.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    AccountStatusUnavailable:
+      description: USER_SERVICE_UNAVAILABLE ou ACCOUNT_OPERATION_UNAVAILABLE. Validation du Bearer ou opération temporairement indisponible.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
   parameters:
+    AccountStatusAccountId:
+      name: id
+      in: path
+      required: true
+      description: UUID du compte bancaire.
+      schema:
+        type: string
+        format: uuid
+        pattern: '^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
     ClientIdempotencyKey:
       name: Idempotency-Key
       in: header

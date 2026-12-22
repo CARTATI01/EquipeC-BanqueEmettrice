@@ -22,12 +22,16 @@ public class IdempotencyService {
 
     private final IdempotencyRecordRepository repository;
     private final TransactionTemplate transaction;
+    private final TransactionTemplate readCommitted;
     private final TransactionTemplate lookup;
 
     public IdempotencyService(IdempotencyRecordRepository repository, PlatformTransactionManager transactionManager) {
         this.repository = repository;
         this.transaction = new TransactionTemplate(transactionManager);
         transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.readCommitted = new TransactionTemplate(transactionManager);
+        readCommitted.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        readCommitted.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.lookup = new TransactionTemplate(transactionManager);
         lookup.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         lookup.setReadOnly(true);
@@ -38,9 +42,17 @@ public class IdempotencyService {
      * containing only the fields approved for replay. The operation must join this transaction.
      */
     public Response execute(Request request, Supplier<Response> operation) {
+        return execute(transaction, request, operation);
+    }
+
+    public Response executeReadCommitted(Request request, Supplier<Response> operation) {
+        return execute(readCommitted, request, operation);
+    }
+
+    private Response execute(TransactionTemplate writes, Request request, Supplier<Response> operation) {
         String hash = hash(request.canonicalRequest());
         try {
-            return transaction.execute(status -> find(request, hash).orElseGet(() -> {
+            return writes.execute(status -> find(request, hash).orElseGet(() -> {
                 Response response = operation.get();
                 repository.saveAndFlush(new IdempotencyRecord(
                         request.actorId(), request.operationType(), request.resourceKey(), request.key(),

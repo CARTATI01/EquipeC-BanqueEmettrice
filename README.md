@@ -182,6 +182,75 @@ ouverts. Le contrôle des opérations en cours relève du futur service. Les
 remboursements tardifs sur compte clôturé sont hors du périmètre académique
 actuel. Ces écarts seront traités avant l'exposition des routes.
 
+### API HTTP des comptes CFL-35
+
+| Route | Rôle | Succès |
+|---|---|---|
+| `POST /api/accounts` | AGENT | `201`, compte initial |
+| `GET /api/accounts/me` | CLIENT | `200`, tableau |
+| `GET /api/accounts?clientId=…` | AGENT | `200`, tableau |
+| `GET /api/accounts/{id}` | AGENT ou CLIENT propriétaire | `200`, compte |
+| `GET /api/accounts/{id}/balance` | AGENT ou CLIENT propriétaire | `200`, solde |
+| `PATCH /api/accounts/{id}/block` | AGENT | `200`, compte et statut historique `BLOCKED` |
+| `PATCH /api/accounts/{id}/unblock` | AGENT | `200`, compte et statut historique `ACTIVE` |
+
+Les routes utilisent le Bearer délégué au User Service. Le POST attend un
+`clientId` UUID, `currency` égale à `MAD` et une occurrence d'`Idempotency-Key`
+de 16 à 128 caractères. Le rejeu restitue les données d'ouverture et le
+statut `201`. Les montants de réponse sont des entiers en centimes. Un compte
+absent ou hors périmètre pour un CLIENT donne la même réponse `404 ACCOUNT_NOT_FOUND`.
+
+Le brouillon OpenAPI conserve l'exemple `CLIENT001`, une devise générique et
+un `409` pour les GET. Les réponses `406`, `415` et le `500` générique sont
+traités par le service. Leur documentation reste à coordonner. Le routage et
+la propagation des en-têtes restent à vérifier avec le Gateway. En cas de
+refus avant le contrôleur, l'audit utilise l'UUID du chemin ou du paramètre
+lorsqu'il est valide, sinon l'UUID de l'acteur comme périmètre de la tentative.
+Un POST refusé avant le contrôleur est audité sans consommer son corps.
+
+### Swagger UI en développement
+
+Swagger est désactivé par défaut. Pour l'activer, ajouter le profil Spring
+`swagger` au profil d'environnement d'Issuer Core.
+
+| Environnement | `SPRING_PROFILES_ACTIVE` | Base |
+|---|---|---|
+| Développement local | `local,swagger` | H2 en mémoire |
+| Développement Docker | `docker,swagger` | PostgreSQL |
+
+Utiliser un seul profil de base de données. Le profil `swagger` configure
+uniquement la documentation. Le Compose actuel conserve `docker`. Pour
+une future exécution Docker avec Swagger, fournir `docker,swagger` comme
+valeur de `SPRING_PROFILES_ACTIVE` au service Issuer Core.
+
+Ouvrir <http://localhost:8082/swagger-ui.html> si Issuer Core est accessible
+sur ce port. Le document est disponible sur `/v3/api-docs` en JSON et sur
+`/v3/api-docs.yaml` en YAML.
+
+Pour essayer une opération métier, utiliser **Authorize** et coller le jeton
+de test fourni par le User Service, sans le préfixe `Bearer`. Swagger UI
+l'ajoute à l'en-tête et ne persiste pas le jeton. Les contrôles de rôle et de
+propriété habituels s'appliquent. Pour ouvrir un compte, renseigner l'UUID
+d'un client de test actif et vérifié, la devise `MAD` et une seule clé
+`Idempotency-Key` de 16 à 128 caractères. Réutiliser la même clé et le même
+corps pour vérifier le rejeu.
+
+La documentation générée couvre les sept opérations de compte du tableau
+ci-dessus et le GET d'identité pour AGENT. Le PUT d'identité reste désactivé.
+La clôture et les dépôts ne sont pas exposés. Les PATCH exigent un motif
+contrôlé et une clé d'idempotence. Un rejeu valide conserve le résultat
+historique même après une transition ultérieure.
+Le contrat interne reste la référence des décisions interéquipes.
+
+| Sujet | Brouillon interne | Documentation générée |
+|---|---|---|
+| Identifiants | Chaînes génériques, exemple `CLIENT001` | UUID stricts, exemples fictifs |
+| Devise et montants | Devise sur trois caractères, montants `int64` | MAD uniquement, entiers `int64` en centimes |
+| En-tête d'ouverture | Clé requise de 16 à 128 caractères | Même contrainte, une seule occurrence |
+| Erreurs de lecture | `409` sur les GET et `404` sur `/me` | Aucun de ces conflits de lecture, liste vide sur `/me` |
+| Négociation et erreurs internes | `406`, `415` et `500` absents de ces opérations | `406` et `500` documentés, `415` sur le POST |
+| Présentation | Tags français et schémas de contrat | Tags `Identity Verification` et `Bank Accounts`, noms des DTO Java, mêmes champs métier |
+
 ### Audit métier des comptes
 
 Le futur appelant écrit un succès dans le callback exécuté à la première

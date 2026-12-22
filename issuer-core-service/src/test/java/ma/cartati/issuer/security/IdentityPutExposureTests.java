@@ -7,6 +7,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.util.UUID;
+import ma.cartati.issuer.audit.service.AuditEventWriter;
 import ma.cartati.issuer.identity.controller.IdentityVerificationController;
 import ma.cartati.issuer.identity.service.IdentityVerificationService;
 import ma.cartati.issuer.integration.UserServiceClient;
@@ -31,6 +32,9 @@ class IdentityPutExposureTests {
 
     @MockitoBean
     private IdentityVerificationService identities;
+
+    @MockitoBean
+    private AuditEventWriter audit;
 
     @Test
     void deniesIdentityWritesByDefaultEvenForAnAuthenticatedAgent() throws Exception {

@@ -5,6 +5,7 @@ import java.time.Clock;
 import java.util.UUID;
 import ma.cartati.issuer.audit.entity.AuditEvent;
 import ma.cartati.issuer.audit.enums.AuditAction;
+import ma.cartati.issuer.audit.enums.AuditBusinessReason;
 import ma.cartati.issuer.audit.enums.AuditOutcome;
 import ma.cartati.issuer.audit.enums.AuditReasonCode;
 import ma.cartati.issuer.audit.enums.AuditResourceType;
@@ -28,24 +29,40 @@ public class AuditEventWriter {
     private final AuditEventRepository events;
     private final AuditActorContext actors;
     private final Clock clock;
-    private final TransactionTemplate failedAttempt;
+    private final TransactionTemplate independentWrite;
 
     AuditEventWriter(AuditEventRepository events, AuditActorContext actors, @Qualifier("auditClock") Clock clock,
                      PlatformTransactionManager transactions) {
         this.events = events;
         this.actors = actors;
         this.clock = clock;
-        this.failedAttempt = new TransactionTemplate(transactions);
-        failedAttempt.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.independentWrite = new TransactionTemplate(transactions);
+        independentWrite.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
     public void recordSuccess(AuditAction action, UUID accountId, String transactionId) {
-        var event = event(action, AuditResourceType.BANK_ACCOUNT, accountId, transactionId, AuditOutcome.SUCCESS, null);
+        insertSuccess(event(action, AuditResourceType.BANK_ACCOUNT, accountId, transactionId, AuditOutcome.SUCCESS, null));
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void recordStatusChange(AuditAction action, UUID accountId, AuditBusinessReason reason) {
+        var actor = actors.requireActor();
+        insertSuccess(new AuditEvent(actor.id(), actor.role(), action, AuditResourceType.BANK_ACCOUNT, accountId,
+                null, null, clock.instant(), AuditOutcome.SUCCESS, java.util.Objects.requireNonNull(reason)));
+    }
+
+    private void insertSuccess(AuditEvent event) {
         try {
             events.insert(event);
         } catch (DataAccessException | PersistenceException failure) {
-            throw new IllegalStateException("Success audit could not be recorded");
+            throw new SuccessAuditUnavailable();
+        }
+    }
+
+    public static final class SuccessAuditUnavailable extends IllegalStateException {
+        private SuccessAuditUnavailable() {
+            super("Success audit could not be recorded");
         }
     }
 
@@ -65,10 +82,35 @@ public class AuditEventWriter {
             };
             var resource = action == AuditAction.ACCOUNT_OPENING ? AuditResourceType.CLIENT : AuditResourceType.BANK_ACCOUNT;
             var event = event(action, resource, targetId, transactionId, outcome, reason);
-            failedAttempt.executeWithoutResult(status -> events.insert(event));
+            independentWrite.executeWithoutResult(status -> events.insert(event));
             return true;
         } catch (RuntimeException failure) {
             LOG.warn("Failed-attempt audit could not be recorded");
+            return false;
+        }
+    }
+
+    /**
+     * Returns true only after the dedicated audit transaction commits.
+     */
+    public boolean recordConsultation(AuditAction action, UUID targetId, boolean allowed) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            LOG.warn("Consultation audit requires a completed read transaction");
+            return false;
+        }
+        try {
+            var resource = switch (action) {
+                case ACCOUNT_LIST_VIEW -> AuditResourceType.CLIENT;
+                case ACCOUNT_VIEW, ACCOUNT_BALANCE_VIEW -> AuditResourceType.BANK_ACCOUNT;
+                default -> throw new IllegalArgumentException("Invalid consultation audit action");
+            };
+            var outcome = allowed ? AuditOutcome.SUCCESS : AuditOutcome.REJECTED;
+            var reason = allowed ? null : AuditReasonCode.BUSINESS_RULE_REJECTED;
+            var event = event(action, resource, targetId, null, outcome, reason);
+            independentWrite.executeWithoutResult(status -> events.insert(event));
+            return true;
+        } catch (RuntimeException failure) {
+            LOG.warn("Consultation audit could not be recorded");
             return false;
         }
     }

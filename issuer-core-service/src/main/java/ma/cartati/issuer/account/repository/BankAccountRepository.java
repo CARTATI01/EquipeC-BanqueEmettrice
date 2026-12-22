@@ -13,6 +13,8 @@ public interface BankAccountRepository extends Repository<BankAccount, UUID> {
 
     Optional<BankAccount> findById(UUID id);
 
+    Optional<BankAccount> findByIdAndHolderId(UUID id, UUID holderId);
+
     Optional<BankAccount> findByAccountNumber(String accountNumber);
 
     List<BankAccount> findByHolderIdOrderByOpenedAtDescIdAsc(UUID holderId, Pageable pageable);

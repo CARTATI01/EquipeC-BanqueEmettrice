@@ -50,7 +50,7 @@ public class AuditEventRepository {
         query.select(criteria.construct(AuditEventView.class, event.get("id"), event.get("actorId"),
                         event.get("actorRole"), event.get("action"), event.get("resourceType"),
                         event.get("resourceId"), event.get("transactionId"), event.get("reasonCode"),
-                        occurredAt, event.get("outcome")))
+                        occurredAt, event.get("outcome"), event.get("businessReasonCode")))
                 .where(matches.toArray(Predicate[]::new))
                 .orderBy(criteria.desc(occurredAt), criteria.desc(event.get("id")));
         return entities.createQuery(query).setFirstResult(offset).setMaxResults(limit).getResultList();

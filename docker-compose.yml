@@ -78,6 +78,15 @@ services:
       # Configuration JWT
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
 
+      # Configuration SMTP
+      SMTP_HOST: ${SMTP_HOST:-smtp.gmail.com}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_AUTH: ${SMTP_AUTH:-true}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
+      SMTP_FROM: ${SMTP_FROM:-}
+
       # Connexion PostgreSQL
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${DB_NAME:-cartati}
       SPRING_DATASOURCE_USERNAME: ${USER_SERVICE_DB_USERNAME:-user_service_app}
@@ -109,7 +118,7 @@ services:
       SERVER_PORT: 8082
 
       # Activation du profil Docker
-      SPRING_PROFILES_ACTIVE: docker
+      SPRING_PROFILES_ACTIVE: docker,swagger
 
       # Connexion PostgreSQL
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/issuer_core

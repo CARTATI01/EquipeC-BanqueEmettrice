@@ -87,7 +87,10 @@ public class UserServiceClient {
         }
     }
 
-    public record UserProfile(UUID id, String role) {
+    public record UserProfile(UUID id, String role, String status) {
+        public UserProfile(UUID id, String role) {
+            this(id, role, null);
+        }
     }
 
     public static final class Failure extends ResponseStatusException {

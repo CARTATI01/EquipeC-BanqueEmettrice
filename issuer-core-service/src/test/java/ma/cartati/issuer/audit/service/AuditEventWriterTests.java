@@ -88,7 +88,8 @@ class AuditEventWriterTests {
         authenticate();
         when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
         doThrow(new DataIntegrityViolationException(FAKE_CREDENTIAL)).when(events).insert(any());
-        assertThatThrownBy(() -> writer.recordSuccess(AuditAction.ACCOUNT_CLOSURE, UUID.randomUUID(), null))
+        assertThatThrownBy(() -> writer.recordStatusChange(AuditAction.ACCOUNT_CLOSURE, UUID.randomUUID(),
+                ma.cartati.issuer.audit.enums.AuditBusinessReason.CUSTOMER_REQUEST))
                 .isInstanceOf(IllegalStateException.class).hasMessage("Success audit could not be recorded").hasNoCause();
         assertThat(writer.recordFailedAttempt(AuditAction.ACCOUNT_CLOSURE, UUID.randomUUID(), null,
                 AuditReasonCode.TECHNICAL_FAILURE)).isFalse();
