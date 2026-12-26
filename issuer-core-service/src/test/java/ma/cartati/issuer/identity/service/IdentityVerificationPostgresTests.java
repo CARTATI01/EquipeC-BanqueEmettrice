@@ -939,6 +939,10 @@ class IdentityVerificationPostgresTests {
                 new JdbcTemplate(context.getBean(javax.sql.DataSource.class))));
         context.registerBean(PanGenerator.class, () -> org.mockito.Mockito.mock(PanGenerator.class));
         context.registerBean(CardPanRepository.class, () -> new CardPanRepository(context.getBean(EntityManager.class)));
+        context.registerBean(IdempotencyService.class, () -> new IdempotencyService(
+                new org.springframework.data.jpa.repository.support.JpaRepositoryFactory(context.getBean(EntityManager.class))
+                        .getRepository(ma.cartati.issuer.idempotency.repository.IdempotencyRecordRepository.class),
+                context.getBean(PlatformTransactionManager.class)));
         context.registerBean(ma.cartati.issuer.card.repository.CardRepository.class, () ->
                 new org.springframework.data.jpa.repository.support.JpaRepositoryFactory(context.getBean(EntityManager.class))
                         .getRepository(ma.cartati.issuer.card.repository.CardRepository.class));
@@ -958,6 +962,148 @@ class IdentityVerificationPostgresTests {
         return node.getBean(CardPanAttribution.class).execute(attempt -> attempt.assign(last4 -> new ClassicCard(
                 em.find(BankAccount.class, accountId), last4, NOW, java.time.LocalDate.of(2027, 1, 1),
                 em.find(CardLimitPolicy.class, UUID.fromString("d8e28306-a1c7-42d0-8ec9-18cadf6adb61")))));
+    }
+
+    @Test
+    void concurrentCardReplaysDoNotGenerateAnotherCardPanOrNonce(CapturedOutput output) throws Exception {
+        provisionPanPolicy();
+        UUID account = createStatusAccount(false);
+        UUID actor = UUID.randomUUID();
+        var request = cardRequest(actor, account, "card-concurrent-replay", "CLASSIC");
+        String pan = candidate(24001);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(ignored -> pan.getBytes(StandardCharsets.US_ASCII));
+        long before = panNoncePosition();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = executor.submit(() -> issueIdempotent(request, account, () -> {
+                entered.countDown();
+                awaitBankAccountLatch(release);
+            }));
+            try {
+                assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+                var second = executor.submit(() -> issueIdempotent(request, account, () -> {
+                    throw new AssertionError("A replay must not execute business side effects");
+                }));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                boolean waiting;
+                do {
+                    waiting = Boolean.TRUE.equals(jdbc.queryForObject("""
+                            SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                               WHERE wait_event_type = 'Lock' AND wait_event = 'advisory'
+                                 AND query LIKE '%pg_advisory_xact_lock%')
+                            """, Boolean.class));
+                    if (!waiting) {
+                        Thread.sleep(20);
+                    }
+                } while (!waiting && System.nanoTime() < deadline);
+                assertThat(waiting).isTrue();
+                release.countDown();
+                assertThat(second.get(20, TimeUnit.SECONDS)).isEqualTo(first.get(20, TimeUnit.SECONDS));
+            } finally {
+                release.countDown();
+            }
+        }
+        org.mockito.Mockito.verify(panGenerator).generateCandidateBytes();
+        assertThat(panNoncePosition() - before).isEqualTo(1L);
+        assertThat(accounts.findById(account).orElseThrow().getBookedBalance()).isEqualByComparingTo("1001");
+        assertThat(openingSuccessCount(actor)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM cards WHERE account_id = ?", Integer.class, account))
+                .isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE actor_id = ?",
+                Integer.class, actor.toString())).isEqualTo(1);
+        assertThatThrownBy(() -> issueIdempotent(
+                cardRequest(actor, account, request.key(), "VIRTUAL"), account, () -> {}))
+                .isInstanceOf(IdempotencyService.IdempotencyConflictException.class).hasNoCause();
+        assertThat(panNoncePosition() - before).isEqualTo(1L);
+        assertThat(output.getAll()).doesNotContain(request.key(), pan);
+    }
+
+    @Test
+    void cardIdempotencyRollsBackEffectsAndAuditOnCollisionAndOnPostAssignmentFailure() throws SQLException {
+        provisionPanPolicy();
+        UUID seedAccount = createStatusAccount(false);
+        UUID account = createStatusAccount(false);
+        UUID actor = UUID.randomUUID();
+        String used = candidate(24101);
+        String fresh = candidate(24102);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(ignored -> used.getBytes(StandardCharsets.US_ASCII));
+        panAttribution.execute(attempt -> attempt.assign(last4 -> panFixtureCard(seedAccount, last4, CardType.CLASSIC)));
+
+        var request = cardRequest(actor, account, "card-collision-atomic", "CLASSIC");
+        when(panGenerator.generateCandidateBytes()).thenAnswer(ignored -> used.getBytes(StandardCharsets.US_ASCII))
+                .thenAnswer(ignored -> fresh.getBytes(StandardCharsets.US_ASCII));
+        long before = panNoncePosition();
+        var callbacks = new AtomicInteger();
+        var issued = issueIdempotent(request, account, callbacks::incrementAndGet);
+        assertThat(callbacks.get()).isEqualTo(2);
+        assertThat(panNoncePosition() - before).isEqualTo(2L);
+        assertThat(accounts.findById(account).orElseThrow().getBookedBalance()).isEqualByComparingTo("1001");
+        assertThat(openingSuccessCount(actor)).isEqualTo(1);
+        assertThat(issueIdempotent(request, account, () -> {
+            throw new AssertionError("Replay must not run after collision retry has committed");
+        })).isEqualTo(issued);
+        assertThat(panNoncePosition() - before).isEqualTo(2L);
+        assertPanRows(UUID.fromString(issued.snapshot()));
+
+        UUID failedAccount = createStatusAccount(false);
+        UUID failedActor = UUID.randomUUID();
+        var failed = cardRequest(failedActor, failedAccount, "card-failed-atomic", "CLASSIC");
+        when(panGenerator.generateCandidateBytes()).thenAnswer(ignored -> candidate(24103).getBytes(StandardCharsets.US_ASCII));
+        var uncommitted = new java.util.concurrent.atomic.AtomicReference<UUID>();
+        assertThatThrownBy(() -> asAuditActor(failedActor, "AGENT", () ->
+                panAttribution.executeIdempotent(failed, attempt -> {
+                    accounts.findById(failedAccount).orElseThrow().credit(BigDecimal.ONE);
+                    auditWriter.recordSuccess(AuditAction.ACCOUNT_OPENING, failedAccount, null);
+                    uncommitted.set(attempt.assign(last4 ->
+                            panFixtureCard(failedAccount, last4, CardType.CLASSIC)).getId());
+                    var synchronization = new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void beforeCommit(boolean readOnly) {
+                            throw new IllegalStateException("fixture commit rejected");
+                        }
+                    };
+                    org.springframework.transaction.support.TransactionSynchronizationManager
+                            .registerSynchronization(synchronization);
+                    return new IdempotencyService.Response(201, uncommitted.get().toString());
+                }))).hasMessage("fixture commit rejected").hasNoCause();
+        assertThat(panNoncePosition() - before).isEqualTo(3L);
+        assertThat(openingSuccessCount(failedActor)).isZero();
+        assertThat(accounts.findById(failedAccount).orElseThrow().getBookedBalance()).isEqualByComparingTo("1000");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE actor_id = ?",
+                Integer.class, failedActor.toString())).isZero();
+        try (var connection = panAdmin(); var statement = connection.prepareStatement("""
+                SELECT (SELECT count(*) FROM cards WHERE id = ?)
+                     + (SELECT count(*) FROM card_pan_protections WHERE card_id = ?)
+                     + (SELECT count(*) FROM card_pan_fingerprints WHERE card_id = ?)
+                """)) {
+            for (int index = 1; index <= 3; index++) {
+                statement.setObject(index, uncommitted.get());
+            }
+            try (var result = statement.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getInt(1)).isZero();
+            }
+        }
+    }
+
+    private IdempotencyService.Response issueIdempotent(IdempotencyService.Request request,
+            UUID account, Runnable beforeAssignment) {
+        var response = new java.util.concurrent.atomic.AtomicReference<IdempotencyService.Response>();
+        asAuditActor(UUID.fromString(request.actorId()), "AGENT", () ->
+                response.set(panAttribution.executeIdempotent(request, attempt -> {
+                    accounts.findById(account).orElseThrow().credit(BigDecimal.ONE);
+                    auditWriter.recordSuccess(AuditAction.ACCOUNT_OPENING, account, null);
+                    beforeAssignment.run();
+                    var card = attempt.assign(last4 -> panFixtureCard(account, last4, CardType.CLASSIC));
+                    return new IdempotencyService.Response(201, card.getId().toString());
+                })));
+        return response.get();
+    }
+
+    private static IdempotencyService.Request cardRequest(UUID actor, UUID account, String key, String product) {
+        return new IdempotencyService.Request(actor.toString(), "TEST_CARD_ISSUANCE", account.toString(),
+                key, product + ":" + account, NOW);
     }
 
     private Card panFixtureCard(UUID accountId, String last4, CardType type) {

@@ -98,7 +98,9 @@ class PanCryptographyPostgresTests {
         var generator = org.mockito.Mockito.mock(ma.cartati.issuer.card.service.PanGenerator.class);
         var repository = org.mockito.Mockito.mock(ma.cartati.issuer.card.repository.CardPanRepository.class);
         var attribution = new ma.cartati.issuer.card.service.CardPanAttribution(
-                generator, crypto, repository, transactions, 2);
+                generator, crypto, repository,
+                org.mockito.Mockito.mock(ma.cartati.issuer.idempotency.service.IdempotencyService.class),
+                transactions, 2, 1);
         assertThatThrownBy(() -> attribution.execute(attempt -> attempt.assign(last4 -> {
             throw new AssertionError("A stale instance must not build a card");
         })))

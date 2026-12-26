@@ -6,6 +6,7 @@ import ma.cartati.issuer.card.repository.CardPanRepository;
 import ma.cartati.issuer.card.repository.CardRepository;
 import ma.cartati.issuer.card.service.CardPanAttribution;
 import ma.cartati.issuer.card.service.PanGenerator;
+import ma.cartati.issuer.idempotency.service.IdempotencyService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
@@ -19,9 +20,11 @@ public class PanCryptographyConfiguration {
 
     @Bean
     CardPanAttribution cardPanAttribution(PanGenerator generator, PanCryptography cryptography,
-            CardPanRepository repository, PlatformTransactionManager manager,
-            @Value("${spring.datasource.hikari.maximum-pool-size:10}") int poolSize) {
-        return new CardPanAttribution(generator, cryptography, repository, manager, poolSize);
+            CardPanRepository repository, IdempotencyService idempotency, PlatformTransactionManager manager,
+            @Value("${spring.datasource.hikari.maximum-pool-size:10}") int poolSize,
+            @Value("${issuer.card.crypto.max-concurrent-attributions:0}") int configuredLimit) {
+        int limit = configuredLimit == 0 ? poolSize / 2 : configuredLimit;
+        return new CardPanAttribution(generator, cryptography, repository, idempotency, manager, poolSize, limit);
     }
 
     @Bean

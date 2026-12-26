@@ -77,15 +77,24 @@ transaction. Seule une violation SQLState `23505` sur
 nouveau candidat après rollback. Après dix collisions, l'opération échoue
 avec une erreur interne générique.
 
-Le futur service d'émission devra vérifier le rejeu d'idempotence dans le
-callback de la tentative avant d'appeler `assign`. Les écritures financières,
-l'audit de succès et le snapshot devront rejoindre cette même transaction.
-`IdempotencyService.executeReadCommitted` ouvre actuellement sa propre
-transaction et ne peut donc pas être imbriqué ici. Prévoir un raccordement
-qui rejoint la transaction de la tentative, puis relit le gagnant après
-rollback si la clé d'idempotence entre en conflit. Reporter les effets
-externes après le commit. Le callback peut être rejoué et doit laisser
-remonter les erreurs de persistance sans essayer de continuer la transaction.
+L'émission passe par `CardPanAttribution.executeIdempotent`, après contrôle
+de l'acteur et de ses habilitations. Le composant rejoint la transaction
+READ COMMITTED de la tentative dans `IdempotencyService`. Un verrou
+consultatif PostgreSQL limité à cette transaction sérialise le périmètre
+acteur, opération, ressource et clé, avant la recherche du résultat.
+La transaction concurrente relit le résultat commité à son tour. Une
+demande divergente échoue avant la génération et un rejeu retourne le
+snapshot historique sans appeler le callback.
+
+La fabrication de la carte, les effets financiers et l'audit de succès
+utilisent la transaction de la tentative. Le composant exige une
+attribution effective avant d'enregistrer un nouveau résultat. Une
+collision PAN annule la tentative et relance le contrôle d'idempotence dans
+la suivante. Le nonce réservé reste consommé. Éviter les transactions
+indépendantes pour les effets métier et reporter les effets externes
+après commit. Le contrat de chaque produit devra préciser les champs
+autorisés dans la demande canonique et le snapshot. Stocker uniquement
+des champs métier approuvés sans PAN, secret ou matériel cryptographique.
 Avant l'émission, vérifier aussi la configuration des journaux PostgreSQL.
 Les détails d'une violation d'unicité peuvent contenir l'empreinte en hexadécimal.
 Coordonner `log_error_verbosity=terse` et la désactivation de la
@@ -141,6 +150,14 @@ immédiatement une attribution excédentaire sans ouvrir de transaction.
 Ce plafond évite que les seules attributions occupent toutes les connexions
 nécessaires aux réservations de nonce. Dimensionner le pool et la capacité
 PostgreSQL pour le trafic des autres fonctionnalités et toutes les instances.
+La propriété `issuer.card.crypto.max-concurrent-attributions` permet de
+réduire ce plafond. Un appel qui attend une clé d'idempotence occupe déjà
+une connexion métier. Dimensionner par instance avec deux connexions par
+attribution admise, le pic bancaire et une marge. Par exemple, avec un
+pool de dix, un pic de quatre et une marge de deux, limiter les
+attributions à deux. Confirmer les valeurs et les délais sous charge
+avec le socle avant activation. Aucun pool supplémentaire n'est requis
+pour cette intégration.
 Un rollback métier ne récupère jamais le nonce. Interdire tout `setval`,
 redémarrage de séquence ou partage d'une clé avec une autre base active.
 L'épuisement du compteur bloque les écritures.

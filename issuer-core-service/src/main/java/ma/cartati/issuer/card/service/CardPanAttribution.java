@@ -10,6 +10,7 @@ import ma.cartati.issuer.card.entity.Card;
 import ma.cartati.issuer.card.repository.CardPanRepository;
 import ma.cartati.issuer.card.security.PanCryptography;
 import ma.cartati.issuer.common.UniqueConstraint;
+import ma.cartati.issuer.idempotency.service.IdempotencyService;
 import org.springframework.dao.DataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -24,28 +25,47 @@ public final class CardPanAttribution {
     private final PanGenerator generator;
     private final PanCryptography cryptography;
     private final CardPanRepository repository;
+    private final IdempotencyService idempotency;
     private final TransactionTemplate transaction;
     private final Semaphore concurrentAttempts;
 
     public CardPanAttribution(PanGenerator generator, PanCryptography cryptography,
-            CardPanRepository repository, PlatformTransactionManager manager, int poolSize) {
-        if (poolSize < 2) {
-            throw new IllegalArgumentException("Card PAN attribution requires at least two connections");
+            CardPanRepository repository, IdempotencyService idempotency, PlatformTransactionManager manager,
+            int poolSize, int maxConcurrentAttributions) {
+        if (poolSize < 2 || maxConcurrentAttributions < 1 || maxConcurrentAttributions > poolSize / 2) {
+            throw new IllegalArgumentException("Invalid card PAN attribution connection budget");
         }
         this.generator = generator;
         this.cryptography = cryptography;
         this.repository = repository;
+        this.idempotency = idempotency;
         transaction = new TransactionTemplate(manager);
         transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
-        concurrentAttempts = new Semaphore(poolSize / 2);
+        concurrentAttempts = new Semaphore(maxConcurrentAttributions);
+    }
+
+    /** Use for issuance. Only approved non-sensitive request fields and response snapshots may be supplied. */
+    public IdempotencyService.Response executeIdempotent(IdempotencyService.Request request,
+            Function<Attempt, IdempotencyService.Response> work) {
+        return executeAttempts(attempt -> idempotency.executeSerializedInCurrentTransaction(request, () -> {
+            var response = work.apply(attempt);
+            if (!attempt.assigned) {
+                throw new IllegalStateException("Card issuance must assign a PAN before recording success");
+            }
+            return response;
+        }));
     }
 
     /**
-     * The work is retried after a PAN collision. Check idempotent replay before assigning a PAN.
+     * Low-level transaction boundary. Issuance must use executeIdempotent.
      * All writes must join this transaction and external effects must run after commit.
      */
     public <T> T execute(Function<Attempt, T> work) {
+        return executeAttempts(work::apply);
+    }
+
+    private <T> T executeAttempts(Function<TransactionAttempt, T> work) {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Card PAN attribution requires an independent transaction boundary");
         }
@@ -83,6 +103,7 @@ public final class CardPanAttribution {
     private final class TransactionAttempt implements Attempt {
 
         private boolean available = true;
+        private boolean assigned;
 
         @Override
         public <C extends Card> C assign(Function<String, C> createCard) {
@@ -112,6 +133,7 @@ public final class CardPanAttribution {
                     }
                     throw failure;
                 }
+                assigned = true;
                 return card;
             } finally {
                 Arrays.fill(candidate, (byte) 0);
