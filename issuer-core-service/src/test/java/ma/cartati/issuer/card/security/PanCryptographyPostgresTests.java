@@ -55,7 +55,8 @@ class PanCryptographyPostgresTests {
         admin = new JdbcTemplate(dataSource(POSTGRES.getUsername(), POSTGRES.getPassword()));
         admin.execute("CREATE ROLE issuer_core_app LOGIN PASSWORD '" + PASSWORD + "'");
         Flyway.configure().dataSource(jdbcUrl(POSTGRES.getDatabaseName()), POSTGRES.getUsername(), POSTGRES.getPassword())
-                .locations("classpath:db/migration", "classpath:db/postgresql").load().migrate();
+                // This suite exercises the V24–V26 primitives independently of the V27 lifecycle.
+                .target("26").locations("classpath:db/migration", "classpath:db/postgresql").load().migrate();
         reconnect();
     }
 
@@ -96,15 +97,13 @@ class PanCryptographyPostgresTests {
         assertThatThrownBy(() -> prepare(crypto)).hasMessageContaining("incompatible").hasNoCause();
         var generator = org.mockito.Mockito.mock(ma.cartati.issuer.card.service.PanGenerator.class);
         var repository = org.mockito.Mockito.mock(ma.cartati.issuer.card.repository.CardPanRepository.class);
-        var card = org.mockito.Mockito.mock(ma.cartati.issuer.card.entity.Card.class);
-        org.mockito.Mockito.when(generator.generateCandidateBytes()).thenReturn(CANDIDATE.clone());
-        org.mockito.Mockito.when(card.getMaskedPan()).thenReturn("************0001");
-        org.mockito.Mockito.when(card.getId()).thenReturn(UUID.randomUUID());
         var attribution = new ma.cartati.issuer.card.service.CardPanAttribution(
                 generator, crypto, repository, transactions, 2);
-        assertThatThrownBy(() -> attribution.execute(attempt -> attempt.assign(last4 -> card)))
+        assertThatThrownBy(() -> attribution.execute(attempt -> attempt.assign(last4 -> {
+            throw new AssertionError("A stale instance must not build a card");
+        })))
                 .hasMessageContaining("incompatible").hasNoCause();
-        org.mockito.Mockito.verify(generator).generateCandidateBytes();
+        org.mockito.Mockito.verifyNoInteractions(generator);
         org.mockito.Mockito.verifyNoInteractions(repository);
         assertThatThrownBy(() -> prepare(crypto(next))).hasMessage("Card key material unavailable").hasNoCause();
         byte[] secondMaterial = new byte[32];

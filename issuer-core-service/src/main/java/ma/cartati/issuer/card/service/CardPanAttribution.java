@@ -90,6 +90,7 @@ public final class CardPanAttribution {
                 throw new IllegalStateException("Card PAN assignment unavailable outside its active attempt");
             }
             available = false;
+            cryptography.requireIssuanceAdmission();
             byte[] candidate = generator.generateCandidateBytes();
             try {
                 String last4 = new String(candidate, 12, 4, StandardCharsets.US_ASCII);

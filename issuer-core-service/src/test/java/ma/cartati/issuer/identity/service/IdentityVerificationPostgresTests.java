@@ -292,6 +292,7 @@ class IdentityVerificationPostgresTests {
 
     @Test
     void cardFoundationsEnforceReferencesAndCatalogPrivileges() throws SQLException {
+        provisionPanPolicy();
         UUID policyId = UUID.randomUUID();
         try (var connection = DriverManager.getConnection(
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
@@ -309,6 +310,11 @@ class IdentityVerificationPostgresTests {
             var policy = entityManager.find(CardLimitPolicy.class, policyId);
             var classic = new ClassicCard(source, "0001", NOW, java.time.LocalDate.of(2027, 1, 1), policy);
             entityManager.persist(classic);
+            entityManager.flush();
+            var protectedPan = panCryptography.prepare(classic.getId(), "9504000100000001".getBytes(StandardCharsets.US_ASCII));
+            cardPans.insertProtection(protectedPan.protection());
+            cardPans.flush();
+            protectedPan.fingerprints().forEach(cardPans::insertFingerprint);
             return classic.getCardReference();
         });
         var loaded = new TransactionTemplate(transactionManager).execute(status -> entityManager.createQuery(
@@ -335,14 +341,19 @@ class IdentityVerificationPostgresTests {
     @Autowired
     private CardPanRepository cardPans;
 
+    @Autowired
+    private ma.cartati.issuer.card.security.PanCryptography panCryptography;
+
     @Test
     void panStorageEnforcesUniquenessAcrossProductsAndAllowsKeyCoexistence(CapturedOutput output) throws SQLException {
+        provisionPanPolicy();
         var expected = new HashMap<UUID, PanCiphertext>();
         var nonces = new AtomicInteger();
         var crypto = new PanProtection(key ->
                 ByteBuffer.allocate(12).putInt(nonces.incrementAndGet()).array());
         var key = new SecretKeySpec(new byte[32], "AES");
         byte[] fixturePan = "9504000100000001".getBytes(StandardCharsets.US_ASCII);
+        byte[] fingerprint = PanProtection.fingerprint(fixturePan, new SecretKeySpec(new byte[32], "HmacSHA256"));
         UUID accountId = createStatusAccount(false);
         var cards = new TransactionTemplate(transactionManager).execute(status -> {
             var account = accounts.findById(accountId).orElseThrow();
@@ -361,35 +372,34 @@ class IdentityVerificationPostgresTests {
             for (var card : products) {
                 entityManager.persist(card);
                 entityManager.flush();
-                var ciphertext = crypto.encrypt(card.getId(), fixturePan, "fixture-aes", key);
+                var ciphertext = crypto.encrypt(card.getId(), fixturePan, PAN_AES.toString(), key);
                 expected.put(card.getId(), ciphertext);
                 cardPans.insertProtection(new CardPanProtection(card.getId(), ciphertext));
+                cardPans.flush();
+                byte[] distinct = fingerprint.clone();
+                distinct[0] ^= (byte) products.indexOf(card);
+                cardPans.insertFingerprint(new CardPanFingerprint(card.getId(), PAN_HMAC_PRIMARY.toString(), distinct));
+                cardPans.insertFingerprint(new CardPanFingerprint(card.getId(), PAN_HMAC_SECONDARY.toString(), distinct));
             }
             return products.stream().map(Card::getId).toList();
         });
         UUID classic = cards.get(0);
-        byte[] fingerprint = PanProtection.fingerprint(fixturePan,
-                new SecretKeySpec(new byte[32], "HmacSHA256"));
-        new TransactionTemplate(transactionManager).executeWithoutResult(status ->
-                cardPans.insertFingerprint(new CardPanFingerprint(
-                        classic, "fixture-hmac-v1", fingerprint)));
-        insertPanFingerprint(classic, "fixture-hmac-v2", fingerprint);
         for (UUID otherProduct : cards.subList(1, cards.size())) {
-            assertPanSqlState(() -> insertPanFingerprint(otherProduct, "fixture-hmac-v1", fingerprint), "23505");
+            assertPanSqlState(() -> insertPanFingerprint(otherProduct, PAN_HMAC_PRIMARY.toString(), fingerprint), "23505");
         }
         byte[] differentFingerprint = fingerprint.clone();
         differentFingerprint[0] = 1;
-        assertPanSqlState(() -> insertPanFingerprint(classic, "fixture-hmac-v1", differentFingerprint), "23505");
-        assertPanSqlState(() -> insertPanFingerprint(classic, "fixture-hmac-v3", new byte[31]), "23514");
-        assertPanSqlState(() -> insertPanFingerprint(UUID.randomUUID(), "fixture-hmac-v3", fingerprint), "23503");
+        assertPanSqlState(() -> insertPanFingerprint(classic, PAN_HMAC_PRIMARY.toString(), differentFingerprint), "23505");
+        assertPanSqlState(() -> insertPanFingerprint(classic, PAN_HMAC_PRIMARY.toString(), new byte[31]), "23514");
+        assertPanSqlState(() -> insertPanFingerprint(UUID.randomUUID(), PAN_HMAC_PRIMARY.toString(), new byte[32]), "23503");
 
         String protectionInsert = """
-                INSERT INTO card_pan_protections VALUES (?, 1, 'fixture-aes', ?, ?)
+                INSERT INTO card_pan_protections VALUES (?, 1, ?, ?, ?)
                 """;
-        assertPanSqlState(() -> jdbc.update(protectionInsert, classic, new byte[12], new byte[32]), "23505");
-        assertPanSqlState(() -> jdbc.update(protectionInsert, UUID.randomUUID(), new byte[12], new byte[32]), "23503");
-        assertPanSqlState(() -> jdbc.update(protectionInsert, UUID.randomUUID(), new byte[11], new byte[32]), "23514");
-        assertPanSqlState(() -> jdbc.update(protectionInsert, UUID.randomUUID(), new byte[12], new byte[31]), "23514");
+        assertPanSqlState(() -> jdbc.update(protectionInsert, classic, PAN_AES.toString(), new byte[12], new byte[32]), "23505");
+        assertPanSqlState(() -> jdbc.update(protectionInsert, UUID.randomUUID(), PAN_AES.toString(), new byte[12], new byte[32]), "23503");
+        assertPanSqlState(() -> jdbc.update(protectionInsert, UUID.randomUUID(), PAN_AES.toString(), new byte[11], new byte[32]), "23514");
+        assertPanSqlState(() -> jdbc.update(protectionInsert, UUID.randomUUID(), PAN_AES.toString(), new byte[12], new byte[31]), "23514");
 
         try (var connection = DriverManager.getConnection(
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
@@ -402,7 +412,7 @@ class IdentityVerificationPostgresTests {
             try (var result = read.executeQuery()) {
                 assertThat(result.next()).isTrue();
                 assertThat(result.getInt(1)).isEqualTo(1);
-                assertThat(result.getString(2)).isEqualTo("fixture-aes");
+                assertThat(result.getString(2)).isEqualTo(PAN_AES.toString());
                 assertThat(result.getBytes(3)).isEqualTo(expected.get(classic).nonce());
                 assertThat(result.getBytes(4)).isEqualTo(expected.get(classic).ciphertextAndTag());
                 var stored = new PanCiphertext(
@@ -598,16 +608,26 @@ class IdentityVerificationPostgresTests {
         var resolver = panResolver(PAN_GENERATION, this::verifiedFixtureKey);
 
         deleteResolutionAlias(firstCard.getId(), PAN_HMAC_SECONDARY);
-        assertThat(resolver.resolve(first.getBytes(StandardCharsets.US_ASCII)).orElseThrow().cardId())
-                .isEqualTo(firstCard.getId());
-
-        deleteResolutionAlias(secondCard.getId(), PAN_HMAC_SECONDARY);
-        insertPanFingerprint(secondCard.getId(), PAN_HMAC_SECONDARY.toString(), PanProtection.fingerprint(
-                first.getBytes(StandardCharsets.US_ASCII), verifiedFixtureKey(PAN_HMAC_SECONDARY).orElseThrow()));
-        assertResolutionFailure(resolver, first, "INCONSISTENT_ALIASES");
-
-        deleteResolutionAlias(firstCard.getId(), PAN_HMAC_PRIMARY);
-        assertResolutionFailure(resolver, first, "REQUIRED_ALIAS_MISSING");
+        try {
+            assertThat(resolver.resolve(first.getBytes(StandardCharsets.US_ASCII)).orElseThrow().cardId())
+                    .isEqualTo(firstCard.getId());
+            deleteResolutionAlias(secondCard.getId(), PAN_HMAC_SECONDARY);
+            try {
+                insertResolutionAlias(secondCard.getId(), PAN_HMAC_SECONDARY, first);
+                assertResolutionFailure(resolver, first, "INCONSISTENT_ALIASES");
+                deleteResolutionAlias(firstCard.getId(), PAN_HMAC_PRIMARY);
+                try {
+                    assertResolutionFailure(resolver, first, "REQUIRED_ALIAS_MISSING");
+                } finally {
+                    insertResolutionAlias(firstCard.getId(), PAN_HMAC_PRIMARY, first);
+                }
+            } finally {
+                deleteResolutionAlias(secondCard.getId(), PAN_HMAC_SECONDARY);
+                insertResolutionAlias(secondCard.getId(), PAN_HMAC_SECONDARY, second);
+            }
+        } finally {
+            insertResolutionAlias(firstCard.getId(), PAN_HMAC_SECONDARY, first);
+        }
     }
 
     @Test
@@ -646,6 +666,35 @@ class IdentityVerificationPostgresTests {
                 jdbc, resolutionCards, keys, ignored -> {}, generation, transactionManager);
     }
 
+    @Test
+    void suspendedIssuanceRefusesJavaBeforeGeneratingOrReservingWithoutBlockingResolution(CapturedOutput output)
+            throws SQLException {
+        provisionPanPolicy();
+        String pan = candidate(23117);
+        Card existing = issueResolutionCard(CardType.CLASSIC, pan);
+        org.mockito.Mockito.clearInvocations(panGenerator);
+        long before = panNoncePosition();
+        try (var connection = panAdmin(); var gate = connection.prepareStatement("SELECT pan_set_issuance(?, ?)")) {
+            gate.setObject(1, PAN_GENERATION);
+            gate.setBoolean(2, false);
+            gate.execute();
+            try {
+                assertThatThrownBy(() -> panAttribution.execute(attempt -> attempt.assign(last4 -> {
+                    throw new AssertionError("A suspended instance must not build a card");
+                }))).hasMessage("Card PAN issuance unavailable").hasNoCause();
+                org.mockito.Mockito.verifyNoInteractions(panGenerator);
+                assertThat(panNoncePosition()).isEqualTo(before);
+                assertThat(panResolver(PAN_GENERATION, this::verifiedFixtureKey)
+                        .resolve(pan.getBytes(StandardCharsets.US_ASCII)).orElseThrow().cardId()).isEqualTo(existing.getId());
+            } finally {
+                gate.setBoolean(2, true);
+                gate.execute();
+            }
+        }
+        assertThat(output.getAll()).doesNotContain(pan, HexFormat.of().formatHex(PanProtection.fingerprint(
+                pan.getBytes(StandardCharsets.US_ASCII), verifiedFixtureKey(PAN_HMAC_PRIMARY).orElseThrow())));
+    }
+
     private Optional<javax.crypto.SecretKey> verifiedFixtureKey(UUID version) {
         if (!version.equals(PAN_HMAC_PRIMARY) && !version.equals(PAN_HMAC_SECONDARY)) {
             return Optional.empty();
@@ -670,6 +719,11 @@ class IdentityVerificationPostgresTests {
             statement.setString(2, version.toString());
             statement.executeUpdate();
         }
+    }
+
+    private void insertResolutionAlias(UUID card, UUID version, String pan) {
+        insertPanFingerprint(card, version.toString(), PanProtection.fingerprint(
+                pan.getBytes(StandardCharsets.US_ASCII), verifiedFixtureKey(version).orElseThrow()));
     }
 
     private static void assertResolutionFailure(ma.cartati.issuer.card.security.PanCardResolver resolver,
@@ -911,17 +965,17 @@ class IdentityVerificationPostgresTests {
         var expiry = java.time.LocalDate.of(2027, 1, 1);
         var level = type == CardType.PREPAID ? IdentificationLevel.ANONYMOUS : null;
         var policy = cardPolicies.findByTypeAndIdentificationLevelAndRevision(type, level, 1).orElseThrow();
-        return switch (type) {
-            case CLASSIC -> new ClassicCard(account, last4, NOW, expiry, policy);
-            case VIRTUAL -> new VirtualCard(account, account.getHolderId(), last4, NOW, expiry, policy,
+        if (type == CardType.CLASSIC) {
+            return new ClassicCard(account, last4, NOW, expiry, policy);
+        }
+        if (type == CardType.VIRTUAL) {
+            return new VirtualCard(account, account.getHolderId(), last4, NOW, expiry, policy,
                     NOW.plusSeconds(60), BigDecimal.ONE, true, null);
-            case PREPAID -> {
-                var balance = new PrepaidBalance(account.getHolderId());
-                entityManager.persist(balance);
-                entityManager.flush();
-                yield new PrepaidCard(balance, level, last4, NOW, expiry, policy);
-            }
-        };
+        }
+        var balance = new PrepaidBalance(account.getHolderId());
+        entityManager.persist(balance);
+        entityManager.flush();
+        return new PrepaidCard(balance, level, last4, NOW, expiry, policy);
     }
 
     private static String candidate(int suffix) {
@@ -939,7 +993,7 @@ class IdentityVerificationPostgresTests {
         return DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
     }
 
-    private static void provisionPanPolicy() throws SQLException {
+    private static synchronized void provisionPanPolicy() throws SQLException {
         try (var connection = panAdmin(); var binding = connection.prepareStatement("""
                 INSERT INTO public.pan_key_bindings VALUES (?, ?, ?, ?) ON CONFLICT (key_id) DO NOTHING
                 """); var statement = connection.prepareStatement("""
@@ -949,11 +1003,23 @@ class IdentityVerificationPostgresTests {
             registerFixtureBinding(binding, PAN_AES, "aes", (byte) 1);
             registerFixtureBinding(binding, PAN_HMAC_PRIMARY, "hmac", (byte) 2);
             registerFixtureBinding(binding, PAN_HMAC_SECONDARY, "hmac", (byte) 3);
-            statement.setObject(1, PAN_GENERATION);
+            UUID initial = UUID.randomUUID();
+            statement.setObject(1, initial);
             statement.setObject(2, PAN_AES);
             statement.setObject(3, PAN_HMAC_PRIMARY);
-            statement.setObject(4, PAN_HMAC_SECONDARY);
-            statement.executeUpdate();
+            statement.setObject(4, null);
+            if (statement.executeUpdate() == 1) {
+                try (var activation = connection.prepareStatement("SELECT public.pan_transition_hmac(?, ?, ?, ?)");
+                     var reopen = connection.prepareStatement("SELECT public.pan_set_issuance(?, TRUE)")) {
+                    activation.setObject(1, initial);
+                    activation.setObject(2, PAN_GENERATION);
+                    activation.setObject(3, PAN_HMAC_PRIMARY);
+                    activation.setObject(4, PAN_HMAC_SECONDARY);
+                    activation.execute();
+                    reopen.setObject(1, PAN_GENERATION);
+                    reopen.execute();
+                }
+            }
         }
     }
 
@@ -2727,7 +2793,8 @@ class IdentityVerificationPostgresTests {
             var sql = jdbc.queryForList("""
                     SELECT query FROM pg_stat_activity WHERE pid = ? AND ? = ANY(pg_blocking_pids(pid))
                     """, String.class, blockedPid, blockerPid);
-            if (!sql.isEmpty()) {
+            // The activity string can still reflect the connection's preceding isolation probe.
+            if (!sql.isEmpty() && !"SHOW TRANSACTION ISOLATION LEVEL".equalsIgnoreCase(sql.getFirst())) {
                 return sql.getFirst();
             }
             Thread.sleep(20);

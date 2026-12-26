@@ -16,7 +16,7 @@ $env:ISSUER_CARD_BIN = '95040001'
 Le générateur produit des candidats PAN internes. Le moteur d'attribution
 et le résolveur restent désactivés avec la configuration standard.
 
-Pour les tests locaux isolés de CFL-62, préparer une base séparée en V26,
+Pour les tests locaux isolés de CFL-62, préparer une base séparée en V27,
 le registre de clés et le manifeste Ed25519 selon le
 [guide monétique](docs/monetique-integration-guide.md#préparation-isolée-des-clés-et-du-manifeste).
 Configurer `PAN_LOCAL_KEY_DIRECTORY`, `PAN_LOCAL_ENVIRONMENT`,
@@ -26,6 +26,10 @@ confiance documentés. Ajouter ensuite l'overlay `compose.pan-local.yml`
 requiert aussi `PAN_LOCAL_RESOLUTION_ENABLED=true`. L'overlay ne doit pas
 être appliqué à la base de développement en V13 ni à l'environnement
 partagé avant validation du socle.
+
+Le [rattrapage HMAC manuel V28](docs/monetique-integration-guide.md#rattrapage-manuel-v28)
+utilise une identité technique distincte et une base isolée. L'émission
+reste suspendue pendant toute la rotation.
 
 Depuis le dossier `issuer-core-service` :
 

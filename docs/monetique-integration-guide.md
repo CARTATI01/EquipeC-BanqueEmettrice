@@ -121,8 +121,9 @@ Sous Windows, l'opérateur doit vérifier les ACL du répertoire et des
 fichiers avant activation. Garder les secrets hors du dépôt et des
 sauvegardes de la base. Un UUID désigne toujours le même matériel.
 
-L'opérateur habilité insère la politique initiale par `INSERT`, puis change
-les versions par `UPDATE` avec une génération neuve. Conserver les
+Le propriétaire provisionne la politique initiale par `INSERT`. À partir
+de V27, l'opérateur habilité change les versions via les fonctions de
+transition décrites ci-dessous. Conserver les
 registres de générations et de clés AES. La préparation lit la politique
 avec `FOR SHARE` dans la transaction d'émission. Une bascule par
 `UPDATE` attend sa fin. L'application doit stocker le résultat de
@@ -192,6 +193,123 @@ append-only. Le rôle applicatif accède uniquement à une fonction de
 comparaison booléenne. Un manifeste valide et ses fichiers modifiés
 ne peuvent pas réattribuer un UUID enregistré.
 
+### Infrastructure de transition V27
+
+V27 démarre avec l'admission d'émission fermée. L'attribution prend un
+verrou partagé sur la politique V24 et vérifie sa génération et la porte
+d'admission avant de générer un candidat. Les insertions SQL de cartes,
+protections et empreintes passent par la même garde. Un trigger différé
+exige la protection et tous les alias obligatoires au commit de chaque
+nouvelle carte. Les inserts directs ne permettent donc ni d'émettre
+pendant la suspension ni de commiter une carte incomplète. La base vérifie
+la présence et l'unicité des alias. La vérification du matériel et le
+calcul correct des empreintes restent du ressort des composants vérifiés.
+
+L'opérateur ferme ou rouvre la porte avec `pan_set_issuance`. Fermer
+attend l'achèvement des transactions qui détiennent le verrou partagé.
+`pan_transition_hmac` exige cette porte fermée et une génération attendue.
+Elle active un nouveau secondaire en gardant le primaire, ou revient à
+une politique simple en promouvant le secondaire ou en conservant le
+primaire. La couverture du primaire cible est vérifiée sur **toutes**
+les cartes dans la transaction de transition sous verrou exclusif, après
+son acquisition en READ COMMITTED. Le trigger de politique impose aussi
+ces contrôles sur les UPDATE administratifs directs. V27 ne modifie pas
+les paramètres AES dans une transition HMAC. Une génération neuve avec
+les mêmes versions permet de remplacer l'ancre de confiance. Le propriétaire de la
+politique peut encore remplacer exclusivement l'AES lors d'une
+restauration, porte fermée, sous une nouvelle génération, avec la
+couverture HMAC vérifiée et les mêmes versions HMAC. La résolution continue de
+lire V24 et reste indépendante de la porte d'émission.
+
+Le DBA accorde uniquement EXECUTE sur `pan_set_issuance(uuid,boolean)`,
+`pan_transition_hmac(uuid,uuid,uuid,uuid)` et
+`pan_clear_rotation_incident(uuid,uuid)` au groupe de transition. Un
+groupe distinct pour le futur worker reçoit EXECUTE uniquement sur
+`pan_lock_backfill(uuid)` et `pan_report_rotation_incident(uuid,uuid)`.
+La première fonction conserve un verrou partagé en transaction et retourne
+l'UUID secondaire autorisé. V27 n'accorde au worker ni lecture des PAN
+chiffrés ni insertion d'alias. Les comptes de transition et de worker
+reçoivent CONNECT et USAGE sur le schéma selon les besoins, sans héritage
+des rôles Flyway, applicatif ou de provisionnement des clés.
+
+Après rollback d'un lot défectueux, signaler l'incident dans une
+**nouvelle transaction** avec la génération du lot et un UUID d'incident.
+La base conserve le premier incident ouvert et ferme l'émission. Une
+génération qui n'est plus active ne peut pas ouvrir un incident sur la
+nouvelle politique. Après correction et validation de l'opérateur,
+acquitter l'UUID exact via `pan_clear_rotation_incident`. L'acquittement
+laisse l'émission fermée. Réexaminer la couverture et vérifier la
+configuration des instances avant la réouverture explicite. Configurer
+des délais de verrou pour les commandes d'exploitation et ne pas activer
+le partagé avant validation du socle.
+
+### Rattrapage manuel V28
+
+Maintenir l'émission suspendue de l'activation de V1+V2 jusqu'au contrôle
+de couverture et à la promotion de V2. Le worker ne s'exécute pas à la
+demande d'une API et ne possède aucun scheduler. Un déclenchement manuel
+traite au plus un lot. Fixer `PAN_BACKFILL_ENABLED=true` uniquement dans
+l'environnement de l'exécution isolée et utiliser le point d'entrée
+`ma.cartati.issuer.card.security.PanBackfillWorker`. Exemple depuis
+`issuer-core-service`, après provisionnement de la base de test ou isolée :
+
+```powershell
+mvn spring-boot:run '-Dspring-boot.run.main-class=ma.cartati.issuer.card.security.PanBackfillWorker'
+```
+
+Fournir hors du dépôt `PAN_BACKFILL_JDBC_URL`, `PAN_BACKFILL_DB_USER`,
+`PAN_BACKFILL_DB_PASSWORD`, `PAN_BACKFILL_KEY_DIRECTORY`,
+`PAN_BACKFILL_TRUST_KEY`, `PAN_BACKFILL_ENVIRONMENT` et
+`PAN_BACKFILL_GENERATION`. Le répertoire et l'ancre suivent les deux
+canaux de confiance existants. Le manifeste signé de cette génération
+doit inclure les clés AES historiques nécessaires et les deux versions
+HMAC actives. `PAN_BACKFILL_BATCH_SIZE` est bornée de 1 à 100 et vaut 25
+par défaut pour limiter le temps de verrouillage et le nombre de buffers
+chiffrés chargés en développement. Elle ne constitue pas un seuil du CDC.
+
+Le DBA accorde au rôle worker distinct CONNECT et USAGE sur le schéma,
+et EXECUTE uniquement sur les fonctions V28
+`pan_reserve_backfill_batch(uuid,uuid,integer)`,
+`pan_load_backfill_batch(uuid,uuid)`,
+`pan_insert_backfill_alias(uuid,uuid,uuid,uuid,bytea)`,
+`pan_complete_backfill_batch(uuid,uuid)`,
+`pan_fail_backfill_batch(uuid,uuid)` et sur la comparaison V26
+`matches_pan_key_binding(uuid,text,text,bytea)`. Aucun SELECT général,
+droits de mise à jour ou de suppression ni pouvoir d'acquittement.
+Les permissions V27 du rôle de transition et celles d'Issuer Core
+restent inchangées. Flyway possède les fonctions V28. Révoquer les droits
+PUBLIC et ne pas réutiliser le compte Flyway pour le worker.
+
+Une connexion dédiée non poolée tient un verrou consultatif PostgreSQL
+pendant la réservation, le traitement et, après rollback, le signalement.
+Chaque fonction d'écriture vérifie aussi ce verrou au niveau transactionnel.
+La réservation persiste la génération et les UUID des cartes, sans données
+cryptographiques. La base refuse le traitement dans la transaction qui
+crée la réservation. Le traitement reprend la politique sous verrou
+partagé, verrouille les protections du lot, vérifie l'AES historique,
+déchiffre et valide le PAN, puis vérifie V1 avant d'ajouter V2. Il ne
+réserve aucun nonce. La clôture du lot et les inserts V2 doivent
+commiter ensemble, y compris si les fonctions SQL sont appelées directement.
+
+`COMPLETED` autorise une nouvelle invocation. `NO_BATCH` signifie
+uniquement qu'aucun lot n'a été réservé, y compris avec SKIP LOCKED.
+Seule la bascule V27 vérifie la couverture de toutes les cartes sous
+verrou exclusif. `BUSY` indique qu'une autre session détient le verrou.
+`INCIDENT` indique que le lot a été annulé et l'incident commité avec
+son UUID de lot. Vérifier la cause par une procédure restreinte, puis
+faire acquitter l'UUID exact par l'opérateur. `RECOVERY_REQUIRED`
+impose de vérifier l'état du lot et la configuration avant de relancer.
+Une interruption laisse le même lot réservable. Elle ne libère pas la
+bascule ni la réouverture. La reprise prend la place de l'ancienne
+session seulement une fois son verrou libéré. Aucun délai n'expire un lot
+ou un incident automatiquement.
+
+La validation technique utilise PostgreSQL isolé. L'accès aux clés
+historiques, la disponibilité pendant la restauration, l'inventaire
+indépendant et la confidentialité des journaux jusqu'au collecteur
+restent des conditions d'exploitation. Conserver les empreintes
+historiques et les protections AES. Ne pas activer le partagé.
+
 ### Préparation isolée des clés et du manifeste
 
 La personne 1 de l'équipe C détient la clé de signature locale et
@@ -224,7 +342,9 @@ SPKI DER de la clé publique encodé en Base64 sur une ligne. L'export peut
 de l'encodage Base64. Le montage contient uniquement le manifeste signé
 et les fichiers `aes-<uuid>.key` et `hmac-<uuid>.key`.
 
-Appliquer V26 avec Flyway sur la **base isolée**. Le DBA provisionne
+Appliquer les migrations jusqu'à V28 avec Flyway sur la **base isolée**
+pour les tests de rattrapage.
+Le DBA provisionne
 un compte opérateur sans héritage depuis le compte Flyway ni depuis
 le compte applicatif. Il lui accorde CONNECT sur la base et USAGE sur
 le schéma si nécessaire, puis uniquement

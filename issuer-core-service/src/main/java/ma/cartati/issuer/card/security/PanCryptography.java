@@ -29,6 +29,16 @@ public class PanCryptography {
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
+    public void requireIssuanceAdmission() {
+        lockPolicy();
+        try {
+            jdbc.queryForList("SELECT public.require_open_pan_issuance(?)", expectedGeneration);
+        } catch (DataAccessException failure) {
+            throw new IllegalStateException("Card PAN issuance unavailable");
+        }
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
     public ProtectedPan prepare(UUID cardId, byte[] pan) {
         if (!PanLuhn.isValidAscii(pan)) {
             throw new IllegalArgumentException("Invalid candidate PAN");
