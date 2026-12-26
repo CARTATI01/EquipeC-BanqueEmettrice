@@ -119,6 +119,7 @@ services:
 
       # Activation du profil Docker
       SPRING_PROFILES_ACTIVE: docker,swagger
+      SPRING_APPLICATION_JSON: '{"issuer":{"identity":{"put-enabled":true}}}'
 
       # Connexion PostgreSQL
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/issuer_core

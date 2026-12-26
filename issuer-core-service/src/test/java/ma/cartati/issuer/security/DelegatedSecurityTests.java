@@ -294,6 +294,19 @@ class DelegatedSecurityTests extends IsolatedH2IntegrationTest {
     }
 
     @Test
+    void rejectsAnExistingTargetThatIsNotAClient() throws Exception {
+        mvc.perform(decision(CLIENT, "nonClientTarget"))
+                .andExpect(status().isBadRequest()).andExpect(error("INVALID_REQUEST"));
+        assertThat(CALLS).hasSize(2);
+        assertNoWrites();
+    }
+
+    @Test
+    void keepsSwaggerUnavailableWhenOnlyThePutIsEnabled() throws Exception {
+        mvc.perform(get("/v3/api-docs")).andExpect(status().isUnauthorized());
+    }
+
+    @Test
     void authenticatesEveryRequestWithoutUsingAnEarlierSuccessfulContext() throws Exception {
         mvc.perform(get(ROUTE, CLIENT).header(HttpHeaders.AUTHORIZATION, "Bearer agent"))
                 .andExpect(status().isOk());
@@ -375,12 +388,13 @@ class DelegatedSecurityTests extends IsolatedH2IntegrationTest {
                         case "Bearer target503" -> me ? 200 : 503;
                         case "Bearer agent", "Bearer client", "Bearer admin", "Bearer malformed" ->
                                 me || path.equals("/api/users/" + CLIENT) ? 200 : 404;
+                        case "Bearer nonClientTarget" -> 200;
                         default -> 401;
                     };
                     if (code == 302) {
                         exchange.getResponseHeaders().set("Location", "/unexpected");
                     }
-                    String role = !me ? "CLIENT" : switch (fixture) {
+                    String role = !me ? ("Bearer nonClientTarget".equals(fixture) ? "ADMIN" : "CLIENT") : switch (fixture) {
                         case "Bearer client" -> "CLIENT";
                         case "Bearer admin" -> "ADMIN";
                         default -> "AGENT";

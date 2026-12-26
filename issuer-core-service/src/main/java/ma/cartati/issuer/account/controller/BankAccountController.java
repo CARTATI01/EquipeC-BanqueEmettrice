@@ -9,6 +9,9 @@ import ma.cartati.issuer.account.dto.request.UnblockAccountRequest;
 import ma.cartati.issuer.account.dto.response.AccountResponse;
 import ma.cartati.issuer.account.dto.response.AccountStatusChangeResponse;
 import ma.cartati.issuer.account.dto.response.BalanceResponse;
+import ma.cartati.issuer.account.dto.response.OperationPage;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.Max;
 import ma.cartati.issuer.account.mapper.BankAccountMapper;
 import ma.cartati.issuer.account.service.BankAccountService;
 import ma.cartati.issuer.common.HttpInputs;
@@ -60,6 +63,13 @@ public class BankAccountController {
     @GetMapping("/{id}/balance")
     public BalanceResponse get_api_accounts__id__balance(@PathVariable("id") String id) {
         return BankAccountMapper.toResponse(service.getBalance(HttpInputs.uuid(id)));
+    }
+
+    @GetMapping("/{id}/operations")
+    public OperationPage get_api_accounts__id__operations(@PathVariable("id") String id,
+            @RequestParam(defaultValue = "0") @Min(0) int page,
+            @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size) {
+        return BankAccountMapper.toResponse(service.getOperations(HttpInputs.uuid(id), page, size));
     }
 
     @PatchMapping(path = "/{id}/block", consumes = MediaType.APPLICATION_JSON_VALUE)

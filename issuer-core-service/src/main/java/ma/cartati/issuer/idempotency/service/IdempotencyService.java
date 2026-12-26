@@ -117,7 +117,7 @@ public class IdempotencyService {
     }
 
     public static final class IdempotencyConflictException extends RuntimeException {
-        private IdempotencyConflictException() {
+        public IdempotencyConflictException() {
             super("IDEMPOTENCY_CONFLICT");
         }
     }

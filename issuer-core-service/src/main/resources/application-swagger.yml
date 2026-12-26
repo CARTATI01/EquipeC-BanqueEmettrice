@@ -13,6 +13,8 @@ springdoc:
     - /api/accounts/me
     - /api/accounts/{id}
     - /api/accounts/{id}/balance
+    - /api/accounts/{id}/operations
+    - /api/accounts/{id}/deposits
     - /api/accounts/{id}/block
     - /api/accounts/{id}/unblock
     - /api/clients/{id}/identity

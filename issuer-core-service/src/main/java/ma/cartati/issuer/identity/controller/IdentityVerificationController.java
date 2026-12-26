@@ -1,6 +1,5 @@
 package ma.cartati.issuer.identity.controller;
 
-import io.swagger.v3.oas.annotations.Hidden;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Pattern;
@@ -34,7 +33,6 @@ public class IdentityVerificationController {
         return IdentityMapper.toResponse(service.consult(UUID.fromString(id)));
     }
 
-    @Hidden
     @PutMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
     public IdentityResponse decide(
             @PathVariable("id") @Pattern(regexp = HttpInputs.UUID_FORMAT) String id,

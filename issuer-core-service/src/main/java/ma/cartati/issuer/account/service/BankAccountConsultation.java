@@ -14,6 +14,9 @@ import ma.cartati.issuer.account.repository.BankAccountRepository;
 import ma.cartati.issuer.audit.enums.AuditAction;
 import ma.cartati.issuer.audit.service.AuditEventWriter;
 import ma.cartati.issuer.integration.UserServiceClient;
+import ma.cartati.issuer.ledger.entity.LedgerEntry;
+import ma.cartati.issuer.ledger.repository.LedgerEntryRepository;
+import org.springframework.data.domain.Page;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
@@ -33,13 +36,15 @@ public class BankAccountConsultation {
     private final AccountOpeningAccess access;
     private final BankAccountRepository accounts;
     private final AuditEventWriter audit;
+    private final LedgerEntryRepository ledger;
     private final TransactionTemplate reads;
 
     public BankAccountConsultation(AccountOpeningAccess access, BankAccountRepository accounts, AuditEventWriter audit,
-                            PlatformTransactionManager transactions) {
+                            PlatformTransactionManager transactions, LedgerEntryRepository ledger) {
         this.access = access;
         this.accounts = accounts;
         this.audit = audit;
+        this.ledger = ledger;
         this.reads = new TransactionTemplate(transactions);
         reads.setReadOnly(true);
         reads.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
@@ -84,6 +89,14 @@ public class BankAccountConsultation {
         return getById(id, AuditAction.ACCOUNT_BALANCE_VIEW, account -> new BalanceView(account.getId(),
                 account.getBookedBalance(), account.getReservedAmount(), account.getAvailableBalance(),
                 account.getCurrency()));
+    }
+
+    Page<LedgerEntry> getOperations(UUID id, int page, int size) {
+        if (page < 0 || size < 1 || size > 100) {
+            throw new IllegalArgumentException("Invalid operations pagination");
+        }
+        return getById(id, AuditAction.ACCOUNT_OPERATIONS_VIEW,
+                account -> ledger.findHistory(account.getId(), PageRequest.of(page, size)));
     }
 
     private <T> T getById(UUID id, AuditAction action, Function<BankAccount, T> project) {

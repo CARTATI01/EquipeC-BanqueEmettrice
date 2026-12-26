@@ -6,6 +6,7 @@ import ma.cartati.issuer.account.service.BankAccountService.OpeningRejected;
 import ma.cartati.issuer.account.service.BankAccountService.OpeningUnavailable;
 import ma.cartati.issuer.account.service.BankAccountReadException;
 import ma.cartati.issuer.account.service.AccountStatusException;
+import ma.cartati.issuer.deposit.service.DepositRejection;
 import ma.cartati.issuer.audit.service.AuditEventWriter.SuccessAuditUnavailable;
 import ma.cartati.issuer.idempotency.service.IdempotencyService.IdempotencyConflictException;
 import ma.cartati.issuer.identity.service.IdentityVerificationService.DecisionConflictException;
@@ -79,6 +80,11 @@ public class IssuerExceptionHandler {
             case ACCOUNT_READ_UNAVAILABLE -> error(HttpStatus.SERVICE_UNAVAILABLE, "ACCOUNT_READ_UNAVAILABLE",
                     "Consultation temporairement indisponible");
         };
+    }
+
+    @ExceptionHandler(DepositRejection.class)
+    ResponseEntity<ApiError> depositRejected(DepositRejection failure) {
+        return error(failure.status(), failure.code(), failure.getMessage());
     }
 
     @ExceptionHandler(AccountStatusException.class)

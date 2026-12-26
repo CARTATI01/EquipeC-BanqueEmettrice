@@ -20,6 +20,7 @@ import java.util.Map;
 import ma.cartati.issuer.common.HttpInputs;
 import ma.cartati.issuer.exception.ApiError;
 import org.springdoc.core.customizers.OpenApiCustomizer;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
@@ -41,16 +42,22 @@ class IssuerOpenApiConfiguration {
     }
 
     @Bean
-    OpenApiCustomizer issuerOperations() {
+    OpenApiCustomizer issuerOperations(@Value("${issuer.identity.put-enabled:false}") boolean identityPutEnabled) {
         return api -> {
             ModelConverters.getInstance().read(ApiError.class).forEach(api.getComponents()::addSchemas);
             var paths = api.getPaths();
-            var identity = paths.get("/api/clients/{id}/identity").getGet();
+            var identityPath = paths.get("/api/clients/{id}/identity");
+            var identity = identityPath.getGet();
             identity.setOperationId("get_api_clients__id__identity");
             describe(identity, "Identity Verification", "Consulter la vérification d'identité",
                     "AGENT. Renvoie UNVERIFIED si le client existe et n'a pas de décision.");
             error(identity, "404", "CLIENT_NOT_FOUND");
             error(identity, "500", "INTERNAL_ERROR, IDENTITY_PERSISTENCE_ERROR");
+            if (identityPutEnabled) {
+                documentIdentityDecision(identityPath.getPut());
+            } else {
+                identityPath.setPut(null);
+            }
 
             var accounts = paths.get("/api/accounts");
             var open = accounts.getPost();
@@ -77,6 +84,20 @@ class IssuerOpenApiConfiguration {
                 error(operation, "503", "USER_SERVICE_UNAVAILABLE, ACCOUNT_READ_UNAVAILABLE, ACCOUNT_OPERATION_UNAVAILABLE");
             }
 
+            var operations = paths.get("/api/accounts/{id}/operations").getGet();
+            bankOperation(operations, "Consulter l'historique des opérations",
+                    "AGENT ou CLIENT propriétaire. Mouvements définitifs, de la date la plus récente à la plus ancienne. "
+                    + "À date égale, ordre décroissant des identifiants internes. Les dates sont en UTC.");
+            error(operations, "404", "ACCOUNT_NOT_FOUND (compte absent ou hors périmètre)");
+            error(operations, "503", "USER_SERVICE_UNAVAILABLE, ACCOUNT_READ_UNAVAILABLE");
+            var deposit = paths.get("/api/accounts/{id}/deposits").getPost();
+            bankOperation(deposit, "Effectuer un dépôt simulé",
+                    "AGENT. Nouveau dépôt sur un compte ACTIVE. Avec le même agent, compte, operationId et montant, "
+                    + "le succès historique est restitué même avec une nouvelle clé, y compris sur un compte bloqué ou clôturé.");
+            deposit.getResponses().get("201").setDescription("Dépôt enregistré ou succès historique rejoué.");
+            error(deposit, "404", "ACCOUNT_NOT_FOUND");
+            error(deposit, "409", "ACCOUNT_BLOCKED, ACCOUNT_CLOSED, DEPOSIT_BALANCE_LIMIT_EXCEEDED, IDEMPOTENCY_CONFLICT");
+            error(deposit, "415", "UNSUPPORTED_MEDIA_TYPE");
             statusChange(paths.get("/api/accounts/{id}/block").getPatch(), "Bloquer un compte",
                     "ACTIVE", "BLOCKED", "ACCOUNT_ALREADY_BLOCKED", "OPERATIONAL_REVIEW");
             statusChange(paths.get("/api/accounts/{id}/unblock").getPatch(), "Débloquer un compte",
@@ -104,6 +125,24 @@ class IssuerOpenApiConfiguration {
                 cents(properties.get("availableBalance"), "Solde disponible", 30000L);
             }
         };
+    }
+
+    private static void documentIdentityDecision(Operation operation) {
+        operation.setOperationId("put_api_clients__id__identity");
+        operation.setSecurity(List.of(new SecurityRequirement().addList("bearerAuth")));
+        describe(operation, "Identity Verification", "Décider de la vérification d'identité",
+                "AGENT uniquement. Le client doit exister et avoir le rôle CLIENT. "
+                + "UNVERIFIED permet VERIFIED ou REJECTED; REJECTED permet VERIFIED. "
+                + "Même agent, client, clé et statut : le succès initial est rejoué même si le statut courant "
+                + "a changé. Les erreurs ne sont pas mémorisées.");
+        operation.getParameters().stream().filter(parameter -> HttpInputs.IDEMPOTENCY_KEY.equals(parameter.getName()))
+                .forEach(parameter -> parameter.getSchema().example("example-identity-decision-001"));
+        operation.getResponses().get("200").setDescription("Décision enregistrée ou succès historique rejoué.");
+        error(operation, "400", "INVALID_REQUEST (UUID, corps, clé ou rôle de la cible invalide)");
+        error(operation, "404", "CLIENT_NOT_FOUND");
+        error(operation, "409", "INVALID_IDENTITY_TRANSITION, IDENTITY_DECISION_CONFLICT, IDEMPOTENCY_CONFLICT");
+        error(operation, "415", "UNSUPPORTED_MEDIA_TYPE");
+        error(operation, "500", "INTERNAL_ERROR, IDENTITY_PERSISTENCE_ERROR");
     }
 
     private static void statusChange(Operation operation, String summary, String from, String to,

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -54,6 +55,96 @@ class IssuerCoreApplicationTests extends IsolatedH2IntegrationTest {
 
     @Autowired
     private MockMvc mvc;
+
+    @Test
+    void accountHistoryEnforcesOwnershipAndAuditsAgentAndAuthenticatedDenials() throws Exception {
+        UUID owner = UUID.randomUUID();
+        UUID agent = UUID.randomUUID();
+        UUID admin = UUID.randomUUID();
+        UUID other = UUID.randomUUID();
+        UUID closed = new TransactionTemplate(transactionManager).execute(status -> {
+            var account = new BankAccount(owner, numbers.nextAccountNumber(), agent, Instant.EPOCH);
+            account.close(agent, Instant.EPOCH);
+            return accounts.save(account).getId();
+        });
+        when(users.currentUser("operations-owner")).thenReturn(new UserProfile(owner, "CLIENT"));
+        when(users.currentUser("operations-other")).thenReturn(new UserProfile(other, "CLIENT"));
+        when(users.currentUser("operations-agent")).thenReturn(new UserProfile(agent, "AGENT"));
+        when(users.currentUser("operations-admin")).thenReturn(new UserProfile(admin, "ADMIN"));
+        String path = "/api/accounts/{id}/operations";
+        mvc.perform(get(path, closed)).andExpect(status().isUnauthorized());
+        mvc.perform(get(path, closed).header("Authorization", "Bearer operations-admin"))
+                .andExpect(status().isForbidden());
+        for (UUID account : List.of(closed, UUID.randomUUID())) {
+            mvc.perform(get(path, account).header("Authorization", "Bearer operations-other"))
+                    .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("ACCOUNT_NOT_FOUND"))
+                    .andExpect(jsonPath("$.message").value("Compte introuvable"));
+        }
+        mvc.perform(get(path, closed).header("Authorization", "Bearer operations-owner").param("page", "-1"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get(path, closed).header("Authorization", "Bearer operations-owner").param("size", "101"))
+                .andExpect(status().isBadRequest());
+        for (String token : List.of("operations-owner", "operations-agent")) {
+            mvc.perform(get(path, closed).header("Authorization", "Bearer " + token))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.page").value(0))
+                    .andExpect(jsonPath("$.size").value(20)).andExpect(jsonPath("$.totalElements").value(0))
+                    .andExpect(jsonPath("$.content").isEmpty());
+        }
+        assertThat(jdbc.queryForList("""
+                SELECT outcome FROM audit_events WHERE resource_id = ? AND action = 'ACCOUNT_OPERATIONS_VIEW'
+                """, String.class, closed)).containsExactlyInAnyOrder("SUCCESS", "REJECTED", "REJECTED");
+    }
+
+    @Test
+    void depositHttpUsesTheContractAndRejectsUnauthorizedRolesAndInvalidMoney() throws Exception {
+        UUID agent = UUID.randomUUID();
+        UUID id = new TransactionTemplate(transactionManager).execute(status -> accounts.save(
+                new BankAccount(UUID.randomUUID(), numbers.nextAccountNumber(), agent, Instant.EPOCH)).getId());
+        when(users.currentUser("deposit-agent")).thenReturn(new UserProfile(agent, "AGENT"));
+        when(users.currentUser("deposit-client")).thenReturn(new UserProfile(UUID.randomUUID(), "CLIENT"));
+        when(users.currentUser("deposit-admin")).thenReturn(new UserProfile(UUID.randomUUID(), "ADMIN"));
+        String body = "{\"operationId\":\"deposit-http\",\"amount\":123,\"currency\":\"MAD\"}";
+        for (String role : List.of("deposit-client", "deposit-admin")) {
+            mvc.perform(depositRequest(id, role, body)).andExpect(status().isForbidden());
+        }
+        for (String invalid : List.of("0", "-1", "1.0", "9223372036854775808", "null", "\"123\"")) {
+            mvc.perform(depositRequest(id, "deposit-agent", body.replace("123", invalid)))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        }
+        mvc.perform(depositRequest(id, "deposit-agent", body.replace("MAD", "EUR")))
+                .andExpect(status().isBadRequest());
+        mvc.perform(depositRequest(id, "deposit-agent", body)).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.accountId").value(id.toString()))
+                .andExpect(jsonPath("$.fundingSourceId").value(id.toString()))
+                .andExpect(jsonPath("$.operationId").value("deposit-http"))
+                .andExpect(jsonPath("$.type").value("DEPOSIT")).andExpect(jsonPath("$.direction").value("CREDIT"))
+                .andExpect(jsonPath("$.amount").value(123)).andExpect(jsonPath("$.currency").value("MAD"))
+                .andExpect(jsonPath("$.transactionId").doesNotExist());
+        assertThat(accounts.findById(id).orElseThrow().getBookedBalance()).isEqualByComparingTo("1.23");
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder depositRequest(
+            UUID accountId, String token, String body) {
+        return post("/api/accounts/{id}/deposits", accountId).header("Authorization", "Bearer " + token)
+                .header("Idempotency-Key", "deposit-http-test-key").contentType("application/json").content(body);
+    }
+
+    @Autowired
+    private ma.cartati.issuer.ledger.service.LedgerEntryService ledger;
+
+    @Test
+    void ledgerPersistsExactCentsOnH2() {
+        UUID id = new TransactionTemplate(transactionManager).execute(status -> accounts.save(
+                new BankAccount(UUID.randomUUID(), numbers.nextAccountNumber(), UUID.randomUUID(), Instant.EPOCH)).getId());
+        UUID entry = new TransactionTemplate(transactionManager).execute(status -> {
+            var source = fundingSources.findByIdForUpdate(id).orElseThrow();
+            source.credit(new BigDecimal("1.23"));
+            return ledger.record(source, "h2-ledger-fixture", null, new BigDecimal("1.23"),
+                    ma.cartati.issuer.ledger.enums.LedgerEntryType.DEPOSIT, null, Instant.EPOCH).getId();
+        });
+        assertThat(jdbc.queryForObject("SELECT amount FROM ledger_entries WHERE id = ?", BigDecimal.class, entry))
+                .isEqualByComparingTo("1.23");
+    }
 
     @MockitoBean
     private UserServiceClient users;

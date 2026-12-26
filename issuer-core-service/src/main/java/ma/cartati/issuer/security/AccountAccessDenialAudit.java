@@ -12,7 +12,7 @@ import org.springframework.security.web.util.matcher.RequestMatcher;
 
 record AccountAccessDenialAudit(AuditEventWriter audit, RequestMatcher opening, RequestMatcher listing,
                                 RequestMatcher personal, RequestMatcher account, RequestMatcher balance,
-                                RequestMatcher block, RequestMatcher unblock) {
+                                RequestMatcher block, RequestMatcher unblock, RequestMatcher operations) {
 
     void record(HttpServletRequest request) {
         var authentication = SecurityContextHolder.getContext().getAuthentication();
@@ -32,10 +32,13 @@ record AccountAccessDenialAudit(AuditEventWriter audit, RequestMatcher opening, 
             var funds = balance.matcher(request);
             var blocking = block.matcher(request);
             var unblocking = unblock.matcher(request);
+            var history = operations.matcher(request);
             if (detail.isMatch()) {
                 audit.recordConsultation(AuditAction.ACCOUNT_VIEW, target(detail.getVariables().get("id"), actor.id()), false);
             } else if (funds.isMatch()) {
                 audit.recordConsultation(AuditAction.ACCOUNT_BALANCE_VIEW, target(funds.getVariables().get("id"), actor.id()), false);
+            } else if (history.isMatch()) {
+                audit.recordConsultation(AuditAction.ACCOUNT_OPERATIONS_VIEW, target(history.getVariables().get("id"), actor.id()), false);
             } else if (blocking.isMatch()) {
                 recordStatusDenial(AuditAction.ACCOUNT_BLOCKING, blocking, actor.id());
             } else if (unblocking.isMatch()) {

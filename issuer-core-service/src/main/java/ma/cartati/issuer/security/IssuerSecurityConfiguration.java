@@ -37,12 +37,14 @@ class IssuerSecurityConfiguration {
         var myAccounts = paths.matcher(HttpMethod.GET, "/api/accounts/me");
         var account = paths.matcher(HttpMethod.GET, "/api/accounts/{id}");
         var balance = paths.matcher(HttpMethod.GET, "/api/accounts/{id}/balance");
+        var operations = paths.matcher(HttpMethod.GET, "/api/accounts/{id}/operations");
         var blockAccount = paths.matcher(HttpMethod.PATCH, "/api/accounts/{id}/block");
         var unblockAccount = paths.matcher(HttpMethod.PATCH, "/api/accounts/{id}/unblock");
+        var deposit = paths.matcher(HttpMethod.POST, "/api/accounts/{id}/deposits");
         var protectedRoutes = new OrRequestMatcher(readIdentity, writeIdentity, openAccount, listAccounts,
-                myAccounts, account, balance, blockAccount, unblockAccount);
+                myAccounts, account, balance, blockAccount, unblockAccount, deposit, operations);
         var deniedAccounts = new AccountAccessDenialAudit(audit, openAccount, listAccounts, myAccounts, account, balance,
-                blockAccount, unblockAccount);
+                blockAccount, unblockAccount, operations);
         AuthorizationManager<RequestAuthorizationContext> writeAuthorization = identityPutEnabled
                 ? AuthorityAuthorizationManager.hasRole("AGENT")
                 : (authentication, request) -> new AuthorizationDecision(false);
@@ -75,9 +77,9 @@ class IssuerSecurityConfiguration {
                             .requestMatchers(paths.matcher(HttpMethod.GET, "/actuator/health")).permitAll()
                             .requestMatchers(readIdentity).hasRole("AGENT")
                             .requestMatchers(writeIdentity).access(writeAuthorization)
-                            .requestMatchers(openAccount, listAccounts, blockAccount, unblockAccount).hasRole("AGENT")
+                            .requestMatchers(openAccount, listAccounts, blockAccount, unblockAccount, deposit).hasRole("AGENT")
                             .requestMatchers(myAccounts).hasRole("CLIENT")
-                            .requestMatchers(account, balance).hasAnyRole("AGENT", "CLIENT")
+                            .requestMatchers(account, balance, operations).hasAnyRole("AGENT", "CLIENT")
                             .anyRequest().denyAll();
                 })
                 .addFilterBefore(new DelegatedBearerFilter(protectedRoutes, users, errors), AnonymousAuthenticationFilter.class)

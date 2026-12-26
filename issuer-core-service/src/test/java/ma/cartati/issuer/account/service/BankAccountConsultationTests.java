@@ -38,7 +38,8 @@ class BankAccountConsultationTests {
     private final BankAccountRepository accounts = mock(BankAccountRepository.class);
     private final AuditEventWriter audit = mock(AuditEventWriter.class);
     private final PlatformTransactionManager transactions = mock(PlatformTransactionManager.class);
-    private final BankAccountConsultation service = new BankAccountConsultation(access, accounts, audit, transactions);
+    private final BankAccountConsultation service = new BankAccountConsultation(access, accounts, audit, transactions,
+            mock(ma.cartati.issuer.ledger.repository.LedgerEntryRepository.class));
     private final Instant openedAt = Instant.parse("2026-01-01T00:00:00Z");
 
     @BeforeEach

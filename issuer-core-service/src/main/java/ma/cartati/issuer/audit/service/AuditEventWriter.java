@@ -101,7 +101,7 @@ public class AuditEventWriter {
         try {
             var resource = switch (action) {
                 case ACCOUNT_LIST_VIEW -> AuditResourceType.CLIENT;
-                case ACCOUNT_VIEW, ACCOUNT_BALANCE_VIEW -> AuditResourceType.BANK_ACCOUNT;
+                case ACCOUNT_VIEW, ACCOUNT_BALANCE_VIEW, ACCOUNT_OPERATIONS_VIEW -> AuditResourceType.BANK_ACCOUNT;
                 default -> throw new IllegalArgumentException("Invalid consultation audit action");
             };
             var outcome = allowed ? AuditOutcome.SUCCESS : AuditOutcome.REJECTED;

@@ -193,6 +193,7 @@ actuel. Ces écarts seront traités avant l'exposition des routes.
 | `GET /api/accounts/{id}/balance` | AGENT ou CLIENT propriétaire | `200`, solde |
 | `PATCH /api/accounts/{id}/block` | AGENT | `200`, compte et statut historique `BLOCKED` |
 | `PATCH /api/accounts/{id}/unblock` | AGENT | `200`, compte et statut historique `ACTIVE` |
+| `POST /api/accounts/{id}/deposits` | AGENT | `201`, dépôt simulé ou résultat historique |
 
 Les routes utilisent le Bearer délégué au User Service. Le POST attend un
 `clientId` UUID, `currency` égale à `MAD` et une occurrence d'`Idempotency-Key`
@@ -235,9 +236,16 @@ d'un client de test actif et vérifié, la devise `MAD` et une seule clé
 `Idempotency-Key` de 16 à 128 caractères. Réutiliser la même clé et le même
 corps pour vérifier le rejeu.
 
-La documentation générée couvre les sept opérations de compte du tableau
-ci-dessus et le GET d'identité pour AGENT. Le PUT d'identité reste désactivé.
-La clôture et les dépôts ne sont pas exposés. Les PATCH exigent un motif
+La documentation générée couvre les opérations de compte du tableau
+ci-dessus et le GET d'identité pour AGENT. Le PUT d'identité apparaît lorsque
+`issuer.identity.put-enabled=true`. La propriété vaut `false` par défaut
+et le Compose de développement l'active explicitement pour Issuer Core.
+Le PUT exige un Bearer AGENT, l'UUID d'un CLIENT, un statut `VERIFIED` ou
+`REJECTED` et une occurrence d'`Idempotency-Key` de 16 à 128 caractères.
+Seuls les succès sont mémorisés pour rejeu.
+La clôture reste hors exposition. Le dépôt attend un montant entier en
+centimes, la devise MAD, un `operationId` et une `Idempotency-Key`.
+Les PATCH exigent un motif
 contrôlé et une clé d'idempotence. Un rejeu valide conserve le résultat
 historique même après une transition ultérieure.
 Le contrat interne reste la référence des décisions interéquipes.

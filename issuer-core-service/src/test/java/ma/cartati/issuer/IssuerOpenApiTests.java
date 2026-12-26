@@ -41,7 +41,7 @@ class IssuerOpenApiTests extends IsolatedH2IntegrationTest {
     }
 
     @Test
-    void generatesOnlyTheEightAvailableOperationsAndTheirSchemas() throws Exception {
+    void documentsTheAvailableOperationsAndTheirSchemas() throws Exception {
         var result = mvc.perform(get("/v3/api-docs")).andReturn();
         assertThat(result.getResolvedException()).isNull();
         assertThat(result.getResponse().getStatus()).isEqualTo(200);
@@ -50,13 +50,15 @@ class IssuerOpenApiTests extends IsolatedH2IntegrationTest {
         var paths = api.path("paths");
         assertThat(paths.fieldNames()).toIterable().containsExactlyInAnyOrder("/api/accounts",
                 "/api/accounts/me", "/api/accounts/{id}", "/api/accounts/{id}/balance", "/api/clients/{id}/identity",
-                "/api/accounts/{id}/block", "/api/accounts/{id}/unblock");
+                "/api/accounts/{id}/block", "/api/accounts/{id}/unblock", "/api/accounts/{id}/deposits",
+                "/api/accounts/{id}/operations");
         assertThat(paths.path("/api/accounts").fieldNames()).toIterable().containsExactlyInAnyOrder("get", "post");
-        for (String path : List.of("/api/accounts/me", "/api/accounts/{id}", "/api/accounts/{id}/balance",
-                "/api/clients/{id}/identity")) {
+        for (String path : List.of("/api/accounts/me", "/api/accounts/{id}", "/api/accounts/{id}/balance")) {
             assertThat(paths.path(path).fieldNames()).toIterable().containsExactly("get");
         }
-        var identity = paths.path("/api/clients/{id}/identity").path("get");
+        var identityPath = paths.path("/api/clients/{id}/identity");
+        assertThat(identityPath.fieldNames()).toIterable().containsExactlyInAnyOrder(expectedIdentityMethods());
+        var identity = identityPath.path("get");
         assertThat(identity.at("/operationId").asText()).isEqualTo("get_api_clients__id__identity");
         assertThat(identity.at("/tags/0").asText()).isEqualTo("Identity Verification");
         assertThat(identity.at("/responses/200/content/application~1json/schema/$ref").asText())
@@ -95,10 +97,27 @@ class IssuerOpenApiTests extends IsolatedH2IntegrationTest {
         assertStatusOperation(api, "unblock", "UnblockAccountRequest", "ACTIVE", "ACCOUNT_ALREADY_ACTIVE",
                 "REVIEW_COMPLETED", "ERRONEOUS_BLOCK_CORRECTED");
         var statusChange = api.at("/components/schemas/AccountStatusChange");
+        var deposit = paths.path("/api/accounts/{id}/deposits").path("post");
+        var operations = paths.path("/api/accounts/{id}/operations").path("get");
+        assertThat(operations.path("operationId").asText()).isEqualTo("get_api_accounts__id__operations");
+        assertThat(operations.at("/parameters/1/schema/default").asInt(-1)).isZero();
+        assertThat(operations.at("/parameters/2/schema/default").asInt()).isEqualTo(20);
+        assertThat(operations.at("/parameters/2/schema/maximum").asInt()).isEqualTo(100);
+        assertThat(operations.at("/responses/200/content/application~1json/schema/$ref").asText())
+                .isEqualTo("#/components/schemas/OperationPage");
+        assertThat(deposit.path("operationId").asText()).isEqualTo("post_api_accounts__id__deposits");
+        assertThat(deposit.at("/parameters/1/name").asText()).isEqualTo("Idempotency-Key");
+        assertThat(deposit.at("/responses/201/content/application~1json/schema/$ref").asText())
+                .isEqualTo("#/components/schemas/DepositResponse");
+        assertThat(api.at("/components/schemas/DepositRequest/properties/amount/format").asText()).isEqualTo("int64");
         assertThat(statusChange.path("properties").fieldNames()).toIterable().containsExactlyInAnyOrder("accountId", "status");
         assertThat(statusChange.path("required")).extracting(JsonNode::asText).containsExactlyInAnyOrder("accountId", "status");
         assertThat(statusChange.at("/properties/accountId/format").asText()).isEqualTo("uuid");
         assertThat(statusChange.at("/properties/status/enum")).extracting(JsonNode::asText).containsExactly("ACTIVE", "BLOCKED");
+    }
+
+    String[] expectedIdentityMethods() {
+        return new String[]{"get"};
     }
 
     private static void assertStatusOperation(JsonNode api, String action, String request, String status, String conflict,

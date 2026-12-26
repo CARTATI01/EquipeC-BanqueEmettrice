@@ -1,6 +1,8 @@
 package ma.cartati.issuer.account.service;
 
 import java.math.BigDecimal;
+import ma.cartati.issuer.ledger.entity.LedgerEntry;
+import org.springframework.data.domain.Page;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -100,6 +102,11 @@ public class BankAccountService {
     @Transactional(propagation = Propagation.NEVER)
     public BalanceView getBalance(UUID accountId) {
         return consultation.getBalance(accountId);
+    }
+
+    @Transactional(propagation = Propagation.NEVER)
+    public Page<LedgerEntry> getOperations(UUID accountId, int page, int size) {
+        return consultation.getOperations(accountId, page, size);
     }
 
     @Transactional(propagation = Propagation.NEVER)
