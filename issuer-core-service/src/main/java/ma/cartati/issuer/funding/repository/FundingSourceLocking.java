@@ -14,4 +14,7 @@ interface FundingSourceLocking {
      */
     @Transactional(propagation = Propagation.MANDATORY)
     Optional<FundingSource> findByIdForUpdate(UUID id);
+
+    /** True only for the managed instance obtained from the current transaction's write lock. */
+    boolean isLockedForUpdate(FundingSource source);
 }

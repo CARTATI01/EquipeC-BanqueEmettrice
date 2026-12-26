@@ -8,6 +8,20 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import ma.cartati.issuer.ledger.enums.LedgerEntryType;
+import ma.cartati.issuer.ledger.repository.LedgerEntryRepository;
+import ma.cartati.issuer.ledger.service.LedgerEntryService;
+import ma.cartati.issuer.card.entity.Card;
+import ma.cartati.issuer.card.entity.CardLimitPolicy;
+import ma.cartati.issuer.card.entity.ClassicCard;
+import ma.cartati.issuer.card.entity.PrepaidBalance;
+import ma.cartati.issuer.card.entity.VirtualCard;
+import ma.cartati.issuer.card.enums.CardType;
+import ma.cartati.issuer.card.enums.IdentificationLevel;
+import ma.cartati.issuer.card.repository.CardLimitPolicyRepository;
+import ma.cartati.issuer.deposit.repository.DepositRepository;
+import ma.cartati.issuer.deposit.service.DepositService;
+import ma.cartati.issuer.deposit.service.DepositRejection;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -127,7 +141,8 @@ import org.testcontainers.containers.PostgreSQLContainer;
         BankAccountNumberGenerator.class, AuditActorContext.class, AuditClockConfiguration.class,
         AuditEventWriter.class, AuditEventReader.class, AuditEventRepository.class,
         BankAccountService.class, BankAccountConfiguration.class, BankAccountConsultation.class,
-        BankAccountStatusOperations.class, BankAccountClosure.class})
+        BankAccountStatusOperations.class, BankAccountClosure.class, LedgerEntryRepository.class, LedgerEntryService.class,
+        DepositRepository.class, DepositService.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @ExtendWith(OutputCaptureExtension.class)
 class IdentityVerificationPostgresTests {
@@ -180,6 +195,499 @@ class IdentityVerificationPostgresTests {
 
     @Autowired
     private BankAccountService bankAccounts;
+
+    @Autowired
+    private LedgerEntryService ledger;
+
+    @Autowired
+    private CardLimitPolicyRepository cardPolicies;
+
+    @Test
+    void selectsFourVersionOnePoliciesAndPreventsApplicationWrites() {
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM card_limit_policies WHERE revision = 1", Integer.class))
+                .isEqualTo(4);
+        assertCardPolicy(CardType.CLASSIC, null, "5000.00", "30000.00", null, null);
+        assertCardPolicy(CardType.PREPAID, IdentificationLevel.ANONYMOUS, "500.00", "2000.00", "1000.00", null);
+        assertCardPolicy(CardType.PREPAID, IdentificationLevel.VERIFIED, "2000.00", "10000.00", "20000.00", null);
+        assertCardPolicy(CardType.VIRTUAL, null, "5000.00", "30000.00", null, "5000.00");
+        assertThat(cardPolicies.findByTypeAndIdentificationLevelAndRevision(CardType.PREPAID, null, 1)).isEmpty();
+        assertThat(cardPolicies.findByTypeAndIdentificationLevelAndRevision(
+                CardType.CLASSIC, IdentificationLevel.VERIFIED, 1)).isEmpty();
+        assertThat(jdbc.queryForObject("""
+                SELECT has_table_privilege(current_user, 'card_limit_policies', 'SELECT')
+                   AND NOT has_table_privilege(current_user, 'card_limit_policies', 'INSERT')
+                   AND NOT has_table_privilege(current_user, 'card_limit_policies', 'UPDATE')
+                   AND NOT has_table_privilege(current_user, 'card_limit_policies', 'DELETE')
+                """, Boolean.class)).isTrue();
+        for (String sql : List.of(
+                "INSERT INTO card_limit_policies SELECT * FROM card_limit_policies",
+                "UPDATE card_limit_policies SET daily_cents = 0",
+                "DELETE FROM card_limit_policies")) {
+            assertThatThrownBy(() -> jdbc.execute(sql)).isInstanceOf(org.springframework.dao.DataAccessException.class)
+                    .rootCause().isInstanceOfSatisfying(SQLException.class,
+                            failure -> assertThat(failure.getSQLState()).isEqualTo("42501"));
+        }
+    }
+
+    private void assertCardPolicy(CardType type, IdentificationLevel level, String daily, String monthly,
+                                  String provision, String virtual) {
+        var policy = cardPolicies.findByTypeAndIdentificationLevelAndRevision(type, level, 1).orElseThrow();
+        assertThat(policy.getCurrency().getCurrencyCode()).isEqualTo("MAD");
+        assertThat(policy.getDailyLimit()).isEqualTo(new BigDecimal(daily));
+        assertThat(policy.getMonthlyLimit()).isEqualTo(new BigDecimal(monthly));
+        assertThat(policy.getProvisionMax()).isEqualTo(provision == null ? null : new BigDecimal(provision));
+        assertThat(policy.getVirtualBudgetMax()).isEqualTo(virtual == null ? null : new BigDecimal(virtual));
+    }
+
+    @Test
+    void rejectsInconsistentPolicyRowsEvenForPrivilegedWriters() throws SQLException {
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var insert = connection.prepareStatement("""
+                     INSERT INTO card_limit_policies
+                         (id, card_type, identification_level, policy_scope, revision, daily_cents, monthly_cents)
+                     VALUES (?, 'CLASSIC', ?, 'CLASSIC', 2, ?, 100)
+                     """)) {
+            insert.setObject(1, UUID.randomUUID());
+            insert.setString(2, null);
+            insert.setLong(3, 101);
+            assertThatThrownBy(insert::executeUpdate).isInstanceOfSatisfying(SQLException.class,
+                    failure -> assertThat(failure.getSQLState()).isEqualTo("23514"));
+            insert.setString(2, "VERIFIED");
+            insert.setLong(3, 100);
+            assertThatThrownBy(insert::executeUpdate).isInstanceOfSatisfying(SQLException.class,
+                    failure -> assertThat(failure.getSQLState()).isEqualTo("23514"));
+        }
+    }
+
+    @Test
+    void cardFoundationsEnforceReferencesAndCatalogPrivileges() throws SQLException {
+        UUID policyId = UUID.randomUUID();
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var insert = connection.prepareStatement("""
+                     INSERT INTO card_limit_policies
+                         (id, card_type, policy_scope, revision, daily_cents, monthly_cents)
+                     VALUES (?, 'CLASSIC', 'CLASSIC', 99, 123, 987)
+                     """)) {
+            insert.setObject(1, policyId);
+            insert.executeUpdate();
+        }
+        UUID account = createStatusAccount(false);
+        var reference = new TransactionTemplate(transactionManager).execute(status -> {
+            var source = accounts.findById(account).orElseThrow();
+            var policy = entityManager.find(CardLimitPolicy.class, policyId);
+            var classic = new ClassicCard(source, "0001", NOW, java.time.LocalDate.of(2027, 1, 1), policy);
+            entityManager.persist(classic);
+            return classic.getCardReference();
+        });
+        var loaded = new TransactionTemplate(transactionManager).execute(status -> entityManager.createQuery(
+                        "SELECT c FROM Card c WHERE c.cardReference = :reference", Card.class)
+                .setParameter("reference", reference).getSingleResult());
+        assertThat(loaded).isInstanceOf(ClassicCard.class);
+        assertThat(loaded.getFundingSourceId()).isEqualTo(account);
+        assertThat(loaded.getMaskedPan()).endsWith("0001");
+        assertThatThrownBy(() -> jdbc.update("""
+                INSERT INTO cards SELECT ?, card_reference, holder_id, last4, issued_at, expiration_date, card_type,
+                    status, policy_id, policy_scope, account_id, prepaid_balance_id, identification_level, expires_at,
+                    max_amount_cents, single_use, allowed_merchant_id, version FROM cards WHERE card_reference = ?
+                """, UUID.randomUUID(), reference)).isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update("UPDATE card_limit_policies SET daily_cents = 1 WHERE id = ?", policyId))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+        assertThat(jdbc.queryForObject("""
+                SELECT has_table_privilege(current_user, 'card_limit_policies', 'SELECT')
+                  AND NOT has_table_privilege(current_user, 'card_limit_policies', 'INSERT')
+                  AND NOT has_table_privilege(current_user, 'card_limit_policies', 'DELETE')
+                  AND NOT has_table_privilege(current_user, 'cards', 'DELETE')
+                """, Boolean.class)).isTrue();
+    }
+
+    @Test
+    void validatesVirtualBudgetAndPersistsAnIndependentPrepaidSource() {
+        UUID accountId = createStatusAccount(false);
+        UUID provisionId = new TransactionTemplate(transactionManager).execute(status -> {
+            var account = accounts.findById(accountId).orElseThrow();
+            var policy = new CardLimitPolicy(UUID.randomUUID(), CardType.VIRTUAL, null,
+                    1, BigDecimal.ONE, new BigDecimal("2.00"), null, new BigDecimal("1.23"));
+            var expiry = java.time.LocalDate.of(2027, 1, 1);
+            assertThatThrownBy(() -> new VirtualCard(account, account.getHolderId(), "0001", NOW, expiry, policy,
+                    NOW.plusSeconds(60), new BigDecimal("1.231"), true, null)).isInstanceOf(IllegalArgumentException.class);
+            var virtual = new VirtualCard(account, account.getHolderId(), "0001", NOW, expiry, policy,
+                    NOW.plusSeconds(60), new BigDecimal("1.23"), true, "merchant-fixture");
+            assertThat(virtual.getMaxAmount()).isEqualByComparingTo("1.23");
+            assertThat(virtual.permitsMerchant("other-fixture")).isFalse();
+            var provision = new PrepaidBalance(account.getHolderId());
+            entityManager.persist(provision);
+            return provision.getId();
+        });
+        assertThat(fundingSources.findById(provisionId)).hasValueSatisfying(source -> {
+            assertThat(source).isInstanceOf(PrepaidBalance.class);
+            assertThat(source.getBookedBalance()).isZero();
+        });
+    }
+
+    @Autowired
+    private LedgerEntryRepository ledgerEntries;
+
+    @Test
+    void accountHistoryPagesCommittedLedgerEntriesAndAuditsEachAgentRead() throws Exception {
+        UUID account = createStatusAccount(false);
+        UUID empty = createStatusAccount(true);
+        UUID agent = allowStatusChanges();
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            var source = fundingSources.findByIdForUpdate(account).orElseThrow();
+            source.capture(new BigDecimal("100"));
+            var capture = ledger.record(source, "history-capture", "Tx-History", new BigDecimal("100"),
+                    LedgerEntryType.CAPTURE, null, NOW);
+            source.credit(new BigDecimal("1.23"));
+            var refund = ledger.record(source, "history-refund", "Tx-History", new BigDecimal("1.23"),
+                    LedgerEntryType.REFUND, capture.getId(), NOW);
+            // Force the common timestamp and observe UUID order from PostgreSQL itself.
+            assertThat(refund.getCreatedAt()).isEqualTo(capture.getCreatedAt());
+        });
+        var ordered = jdbc.queryForList("""
+                SELECT operation_id FROM ledger_entries WHERE funding_source_id = ? ORDER BY created_at DESC, id DESC
+                """, String.class, account);
+        var mvc = accountMvc();
+        asAuditActor(agent, "AGENT", () -> {
+            try {
+                for (int index = 0; index < 2; index++) {
+                    mvc.perform(get("/api/accounts/{id}/operations", account)
+                                    .param("page", Integer.toString(index)).param("size", "1"))
+                            .andExpect(status().isOk()).andExpect(jsonPath("$.page").value(index))
+                            .andExpect(jsonPath("$.size").value(1)).andExpect(jsonPath("$.totalElements").value(2))
+                            .andExpect(jsonPath("$.content[0].operationId").value(ordered.get(index)))
+                            .andExpect(jsonPath("$.content[0].transactionId").value("Tx-History"))
+                            .andExpect(jsonPath("$.content[0].createdAt").value(NOW.toString()))
+                            .andExpect(jsonPath("$.content[0].amount").value(ordered.get(index).endsWith("refund") ? 123 : 10000))
+                            .andExpect(jsonPath("$.content[0].originalEntryId").doesNotExist());
+                }
+                mvc.perform(get("/api/accounts/{id}/operations", empty)
+                                .param("page", "2147483647").param("size", "100"))
+                        .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(0))
+                        .andExpect(jsonPath("$.content").isEmpty());
+            } catch (Exception error) {
+                throw new AssertionError(error);
+            }
+        });
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM audit_events WHERE actor_id = ? AND action = 'ACCOUNT_OPERATIONS_VIEW'
+                    AND outcome = 'SUCCESS'
+                """, Integer.class, agent)).isEqualTo(3);
+    }
+
+    @Autowired
+    private DepositService depositService;
+
+    @MockitoBean
+    private AuthenticatedIdentityContext depositActor;
+
+    @Test
+    void depositsAliasNewKeysWithoutRepeatingEffectsEvenAfterBlocking() {
+        UUID account = createStatusAccount(false);
+        UUID agent = allowStatusChanges();
+        UUID otherAccount = createStatusAccount(false);
+        var first = depositAs(agent, account, "deposit-1", 123, "first-deposit-key");
+        asAuditActor(agent, "AGENT", () -> block(account, "block-deposit-account"));
+        var alias = depositAs(agent, account, "deposit-1", 123, "alias-deposit-key");
+        assertThat(alias).isEqualTo(first);
+        assertThat(depositAs(agent, account, "deposit-1", 123, "alias-deposit-key")).isEqualTo(first);
+        assertThatThrownBy(() -> depositAs(agent, account, "deposit-2", 123, "alias-deposit-key"))
+                .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+        assertThatThrownBy(() -> depositAs(agent, account, "deposit-1", 124, "changed-deposit-key"))
+                .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+        assertThatThrownBy(() -> depositAs(UUID.randomUUID(), account, "deposit-1", 123, "foreign-deposit-key"))
+                .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+        assertThatThrownBy(() -> depositAs(agent, account, "deposit-new", 123, "blocked-deposit-key"))
+                .isInstanceOfSatisfying(DepositRejection.class, failure ->
+                        assertThat(failure.code()).isEqualTo("ACCOUNT_BLOCKED"));
+        depositAs(agent, otherAccount, "deposit-1", 123, "first-deposit-key");
+        assertFinancialState(account, FundingSourceStatus.BLOCKED, "1001.23", "100");
+        assertDepositEffects(account, 1);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM idempotency_records WHERE resource_key = ? AND operation_type = 'ACCOUNT_DEPOSIT'
+                """, Integer.class, account.toString())).isEqualTo(2);
+        assertThat(jdbc.queryForObject("""
+                SELECT has_table_privilege(current_user, 'deposits', 'SELECT')
+                   AND has_table_privilege(current_user, 'deposits', 'INSERT')
+                   AND NOT has_table_privilege(current_user, 'deposits', 'UPDATE')
+                   AND NOT has_table_privilege(current_user, 'deposits', 'DELETE')
+                   AND NOT has_table_privilege(current_user, 'deposits', 'TRUNCATE')
+                """, Boolean.class)).isTrue();
+        // Simulate later settlement of the entire balance before closing the account.
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            var source = (BankAccount) fundingSources.findByIdForUpdate(account).orElseThrow();
+            source.unblock();
+            source.reserve(source.getAvailableBalance());
+            source.capture(source.getBookedBalance());
+            source.close(agent, NOW);
+        });
+        assertThat(depositAs(agent, account, "deposit-1", 123, "closed-historical-key")).isEqualTo(first);
+        assertFinancialState(account, FundingSourceStatus.CLOSED, "0", "0");
+        assertDepositEffects(account, 1);
+    }
+
+    @Test
+    void rejectsNewDepositsOnClosedOrMissingAccounts() {
+        UUID agent = allowStatusChanges();
+        UUID id = new TransactionTemplate(transactionManager).execute(status -> {
+            var account = new BankAccount(UUID.randomUUID(), numbers.nextAccountNumber(), agent, NOW);
+            account.close(agent, NOW);
+            return accounts.save(account).getId();
+        });
+        assertThatThrownBy(() -> depositAs(agent, id, "closed-op", 1, "closed-deposit-key"))
+                .isInstanceOfSatisfying(DepositRejection.class, failure -> assertThat(failure.code()).isEqualTo("ACCOUNT_CLOSED"));
+        assertThatThrownBy(() -> depositAs(agent, UUID.randomUUID(), "missing-op", 1, "missing-deposit-key"))
+                .isInstanceOfSatisfying(DepositRejection.class, failure -> assertThat(failure.code()).isEqualTo("ACCOUNT_NOT_FOUND"));
+        assertDepositEffects(id, 0);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void serializesConcurrentDeposits(boolean sameOperation) throws Exception {
+        UUID id = createStatusAccount(false);
+        UUID agent = allowStatusChanges();
+        var start = new CyclicBarrier(2);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(() -> {
+                start.await(8, TimeUnit.SECONDS);
+                return depositAs(agent, id, "op-1", 100, "concurrent-key-one");
+            });
+            var second = workers.submit(() -> {
+                start.await(8, TimeUnit.SECONDS);
+                return depositAs(agent, id, sameOperation ? "op-1" : "op-2", 100, "concurrent-key-two");
+            });
+            if (sameOperation) {
+                assertThat(first.get(15, TimeUnit.SECONDS)).isEqualTo(second.get(15, TimeUnit.SECONDS));
+            } else {
+                assertThat(first.get(15, TimeUnit.SECONDS)).isNotEqualTo(second.get(15, TimeUnit.SECONDS));
+            }
+        }
+        assertDepositEffects(id, sameOperation ? 1 : 2);
+        assertFinancialState(id, FundingSourceStatus.ACTIVE, sameOperation ? "1001" : "1002", "100");
+    }
+
+    @Test
+    void depositWaitingOnBlockingTransactionSeesTheBlockedAccount() throws Exception {
+        UUID id = createStatusAccount(false);
+        UUID agent = allowStatusChanges();
+        var locked = new CompletableFuture<Integer>();
+        var release = new CountDownLatch(1);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var blocking = workers.submit(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                fundingSources.findByIdForUpdate(id).orElseThrow().block();
+                locked.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("Block release timed out");
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(error);
+                }
+            }));
+            try {
+                int blocker = locked.get(8, TimeUnit.SECONDS);
+                var pending = workers.submit(() -> assertThatThrownBy(
+                        () -> depositAs(agent, id, "wait-op", 100, "deposit-wait-for-block"))
+                        .isInstanceOfSatisfying(DepositRejection.class,
+                                failure -> assertThat(failure.code()).isEqualTo("ACCOUNT_BLOCKED")));
+                awaitBlockedStatusQuery(blocker);
+                release.countDown();
+                blocking.get(12, TimeUnit.SECONDS);
+                pending.get(12, TimeUnit.SECONDS);
+            } finally {
+                release.countDown();
+            }
+        }
+        assertFinancialState(id, FundingSourceStatus.BLOCKED, "1000", "100");
+        assertDepositEffects(id, 0);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"ledger_entries", "audit_events", "idempotency_records"})
+    void depositRollsBackWhenAnyRequiredWriteFails(String table) throws SQLException {
+        UUID id = createStatusAccount(false);
+        UUID agent = allowStatusChanges();
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var statement = connection.createStatement()) {
+            statement.execute("REVOKE INSERT ON " + table + " FROM issuer_core_app");
+            try {
+                assertThatThrownBy(() -> depositAs(agent, id, "rollback-op", 123, "deposit-rollback-key"))
+                        .isInstanceOf(RuntimeException.class);
+            } finally {
+                statement.execute("GRANT INSERT ON " + table + " TO issuer_core_app");
+            }
+        }
+        assertFinancialState(id, FundingSourceStatus.ACTIVE, "1000", "100");
+        assertDepositEffects(id, 0);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE resource_key = ?", Integer.class,
+                id.toString())).isZero();
+    }
+
+    private DepositService.Result depositAs(UUID agent, UUID id, String operationId, long amount, String key) {
+        when(depositActor.currentActor()).thenReturn(Optional.of(new AuthenticatedIdentityContext.Actor(agent, "AGENT")));
+        var result = new java.util.concurrent.atomic.AtomicReference<DepositService.Result>();
+        asAuditActor(agent, "AGENT", () -> result.set(depositService.deposit(id, operationId, amount, "MAD", key)));
+        return result.get();
+    }
+
+    private void assertDepositEffects(UUID id, int count) {
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM deposits WHERE bank_account_id = ?", Integer.class, id))
+                .isEqualTo(count);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM ledger_entries WHERE funding_source_id = ?
+                  AND entry_type = 'DEPOSIT' AND direction = 'CREDIT'
+                """, Integer.class, id)).isEqualTo(count);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM audit_events WHERE resource_id = ? AND action = 'ACCOUNT_DEPOSIT' AND outcome = 'SUCCESS'
+                """, Integer.class, id)).isEqualTo(count);
+    }
+
+    private static final String LEDGER_TRANSACTION = " Tx-A-ledger-001 ";
+
+    @Test
+    void ledgerPersistsExactCentsAndOnlyPermitsSelectAndInsert() {
+        UUID source = createStatusAccount(false);
+        UUID captured = ledgerCapture(source);
+        assertThat(jdbc.queryForObject("SELECT transaction_id FROM ledger_entries WHERE id = ?", String.class, captured))
+                .isEqualTo(LEDGER_TRANSACTION);
+        assertThat(jdbc.queryForObject("SELECT amount FROM ledger_entries WHERE id = ?", BigDecimal.class, captured))
+                .isEqualByComparingTo("100.00");
+        assertThatThrownBy(() -> jdbc.update("UPDATE ledger_entries SET amount = 1 WHERE id = ?", captured))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+        assertThatThrownBy(() -> jdbc.update("DELETE FROM ledger_entries WHERE id = ?", captured))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+        assertThatThrownBy(() -> jdbc.execute("TRUNCATE ledger_entries"))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+        assertThatThrownBy(() -> jdbc.update("""
+                INSERT INTO ledger_entries(id, funding_source_id, operation_id, amount, currency, direction,
+                    entry_type, created_at) VALUES (?, ?, 'fraction-fixture', 1.001, 'MAD', 'CREDIT', 'DEPOSIT', CURRENT_TIMESTAMP)
+                """, UUID.randomUUID(), source)).isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void ledgerRequiresTheCurrentFundingSourceLock() {
+        UUID source = createStatusAccount(false);
+        var detached = fundingSources.findById(source).orElseThrow();
+        assertThatThrownBy(() -> ledger.record(detached, "fixture", null, BigDecimal.ONE, LedgerEntryType.DEPOSIT, null, NOW))
+                .isInstanceOf(org.springframework.transaction.IllegalTransactionStateException.class);
+        assertThatThrownBy(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status ->
+                ledger.record(fundingSources.findById(source).orElseThrow(), "fixture", null,
+                        BigDecimal.ONE, LedgerEntryType.DEPOSIT, null, NOW)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("funding source lock");
+    }
+
+    @Test
+    void ledgerRejectsDuplicateMovementsButDoesNotMakeOperationIdsGlobal() {
+        UUID first = createStatusAccount(false);
+        UUID second = createStatusAccount(false);
+        ledgerCredit(first, "shared-operation", null, null, "1.23");
+        assertThatThrownBy(() -> ledgerCredit(first, "shared-operation", null, null, "1.23"))
+                .isInstanceOf(LedgerEntryService.DuplicateLedgerOperationException.class)
+                .hasMessage("Ledger operation already recorded").hasNoCause();
+        ledgerCredit(second, "shared-operation", null, null, "1.23");
+        assertFinancialState(first, FundingSourceStatus.ACTIVE, "1001.23", "100");
+        assertFinancialState(second, FundingSourceStatus.ACTIVE, "1001.23", "100");
+    }
+
+    @Test
+    void ledgerValidatesRefundOriginAndAllowsMultiplePartialRefunds() {
+        UUID source = createStatusAccount(false);
+        UUID other = createStatusAccount(false);
+        UUID capture = ledgerCapture(source);
+        assertThatThrownBy(() -> ledgerCredit(other, "wrong-source", LEDGER_TRANSACTION, capture, "1"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ledgerCredit(source, "wrong-transaction", "tx-a-ledger-001", capture, "1"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ledgerCredit(source, "unknown-capture", LEDGER_TRANSACTION, UUID.randomUUID(), "1"))
+                .isInstanceOf(IllegalArgumentException.class);
+        ledgerCredit(source, "refund-1", LEDGER_TRANSACTION, capture, "30.25");
+        ledgerCredit(source, "refund-2", LEDGER_TRANSACTION, capture, "69.75");
+        assertThatThrownBy(() -> ledgerCredit(source, "refund-3", LEDGER_TRANSACTION, capture, "0.01"))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("exceeds");
+        assertFinancialState(source, FundingSourceStatus.ACTIVE, "1000", "0");
+    }
+
+    @Test
+    void concurrentLedgerRefundsCannotExceedTheCapture() throws Exception {
+        UUID source = createStatusAccount(false);
+        UUID capture = ledgerCapture(source);
+        var start = new CyclicBarrier(2);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(() -> raceLedgerRefund(start, source, capture, "refund-a"));
+            var second = workers.submit(() -> raceLedgerRefund(start, source, capture, "refund-b"));
+            assertThat(List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(true, false);
+        }
+        assertFinancialState(source, FundingSourceStatus.ACTIVE, "960", "0");
+    }
+
+    @Test
+    void rollsBackLedgerBalanceAuditAndIdempotencyTogether() throws SQLException {
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE public.ledger_operation_fixture (id UUID PRIMARY KEY)");
+            statement.execute("GRANT SELECT, INSERT ON public.ledger_operation_fixture TO issuer_core_app");
+        }
+        UUID source = createStatusAccount(false);
+        UUID agent = UUID.randomUUID();
+        var request = new IdempotencyService.Request(agent.toString(), "LEDGER_TEST", source.toString(),
+                "ledger-fixture-key", "amount=12.34", NOW);
+        asAuditActor(agent, "AGENT", () -> assertThatThrownBy(() -> idempotency.executeReadCommitted(request, () -> {
+            var locked = fundingSources.findByIdForUpdate(source).orElseThrow();
+            locked.credit(new BigDecimal("12.34"));
+            jdbc.update("INSERT INTO ledger_operation_fixture (id) VALUES (?)", source);
+            ledger.record(locked, "rollback-fixture", null, new BigDecimal("12.34"), LedgerEntryType.DEPOSIT, null, NOW);
+            auditWriter.recordSuccess(AuditAction.ACCOUNT_OPENING, source, null);
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void beforeCommit(boolean readOnly) {
+                            throw new IllegalStateException("fixture commit failure");
+                        }
+                    });
+            return new IdempotencyService.Response(200, "fixture");
+        })).hasMessage("fixture commit failure"));
+        assertFinancialState(source, FundingSourceStatus.ACTIVE, "1000", "100");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ledger_entries WHERE funding_source_id = ?", Integer.class, source))
+                .isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ledger_operation_fixture WHERE id = ?", Integer.class, source))
+                .isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_events WHERE resource_id = ?", Integer.class, source))
+                .isZero();
+        assertThat(idempotency.replay(request)).isEmpty();
+    }
+
+    private UUID ledgerCapture(UUID id) {
+        return new TransactionTemplate(transactionManager).execute(status -> {
+            var source = fundingSources.findByIdForUpdate(id).orElseThrow();
+            source.capture(new BigDecimal("100"));
+            return ledger.record(source, "capture-fixture", LEDGER_TRANSACTION, new BigDecimal("100"),
+                    LedgerEntryType.CAPTURE, null, NOW).getId();
+        });
+    }
+
+    private void ledgerCredit(UUID id, String operation, String transaction, UUID capture, String amount) {
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            var source = fundingSources.findByIdForUpdate(id).orElseThrow();
+            BigDecimal value = new BigDecimal(amount);
+            source.credit(value);
+            ledger.record(source, operation, transaction, value,
+                    capture == null ? LedgerEntryType.DEPOSIT : LedgerEntryType.REFUND, capture, NOW);
+        });
+    }
+
+    private boolean raceLedgerRefund(CyclicBarrier start, UUID source, UUID capture, String operation) throws Exception {
+        start.await(8, TimeUnit.SECONDS);
+        try {
+            ledgerCredit(source, operation, LEDGER_TRANSACTION, capture, "60");
+            return true;
+        } catch (IllegalStateException failure) {
+            assertThat(failure).hasMessageContaining("exceeds captured amount");
+            return false;
+        }
+    }
 
     @MockitoBean
     private AccountOpeningAccess openingAccess;
@@ -983,7 +1491,8 @@ class IdentityVerificationPostgresTests {
             return result;
         }).when(observedRepository).findByHolderIdOrderByOpenedAtDescIdAsc(
                 org.mockito.ArgumentMatchers.eq(holder), any());
-        var consultation = new BankAccountConsultation(openingAccess, observedRepository, auditWriter, transactionManager);
+        var consultation = new BankAccountConsultation(openingAccess, observedRepository, auditWriter, transactionManager,
+                ledgerEntries);
         var service = new BankAccountService(openingAccess, repository, accounts, numbers, idempotency, auditWriter,
                 Clock.systemUTC(), consultation, mock(BankAccountStatusOperations.class), mock(BankAccountClosure.class));
         asAuditActor(agent, "AGENT", () -> {

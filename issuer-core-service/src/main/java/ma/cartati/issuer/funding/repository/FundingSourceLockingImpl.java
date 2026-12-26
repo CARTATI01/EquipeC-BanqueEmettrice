@@ -11,6 +11,7 @@ import ma.cartati.issuer.funding.entity.FundingSource;
 import org.hibernate.FlushMode;
 import org.hibernate.engine.spi.SessionImplementor;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionSynchronization;
 
 class FundingSourceLockingImpl implements FundingSourceLocking {
 
@@ -49,7 +50,20 @@ class FundingSourceLockingImpl implements FundingSourceLocking {
         if (!found) {
             return Optional.empty();
         }
-        return Optional.of(entityManager.find(FundingSource.class, id,
-                Map.of("jakarta.persistence.cache.retrieveMode", CacheRetrieveMode.BYPASS)));
+        var source = entityManager.find(FundingSource.class, id,
+                Map.of("jakarta.persistence.cache.retrieveMode", CacheRetrieveMode.BYPASS));
+        TransactionSynchronizationManager.registerSynchronization(new FundingSourceLock(source));
+        return Optional.of(source);
+    }
+
+    @Override
+    public boolean isLockedForUpdate(FundingSource source) {
+        return source != null && TransactionSynchronizationManager.isSynchronizationActive()
+                && entityManager.contains(source)
+                && TransactionSynchronizationManager.getSynchronizations().stream()
+                .anyMatch(sync -> sync instanceof FundingSourceLock lock && lock.source() == source);
+    }
+
+    private record FundingSourceLock(FundingSource source) implements TransactionSynchronization {
     }
 }

@@ -30,8 +30,8 @@ Les scénarios interéquipes obligatoires sont listés dans [AGENTS.md](../AGENT
 | C-ACC-01 | Ouverture et numérotation | AGENT | Client existant de rôle CLIENT, statut effectif ACTIVE, identité VERIFIED | Plusieurs comptes possibles, compte actif à zéro, numéro fictif CPT- à douze chiffres issu d'une séquence sans cycle | Client inéligible, clé réutilisée pour une autre cible ou séquence épuisée | Implémentée et exposée dans Issuer Core. Raccordement Gateway à valider. `BankAccountServiceTests`, `BankAccountControllerTests` et suite PostgreSQL. |
 | C-ACC-02 | Blocage opérationnel | AGENT | Motif contrôlé, compte ACTIVE pour bloquer et BLOCKED pour débloquer | Blocage de durée indéterminée, déblocage manuel. Soldes, réservations, titulaire et cartes inchangés. Audit atomique | État déjà atteint sous une nouvelle clé ou compte CLOSED | Service et routes PATCH implémentés. `BankAccountStatusOperationsTests`, MockMvc et suite PostgreSQL. |
 | C-ACC-03 | Consultation des comptes et soldes | CLIENT propriétaire, AGENT | Acteur authentifié. Pour la liste AGENT, cible CLIENT existante | Comptes ACTIVE, BLOCKED et CLOSED. Liste vide pour un client existant sans compte. Lecture AGENT auditée avant restitution | ADMIN et rôles interdits en 403. Compte absent ou hors périmètre CLIENT en 404. Client cible absent ou de mauvais rôle en 404. Indisponibilité du User Service ou échec d'audit obligatoire en 503 | Implémentée et exposée dans Issuer Core. `BankAccountConsultationTests`, `BankAccountControllerTests` et suite PostgreSQL. |
-| C-CARD-01 | Provision et plafonds | CLIENT consulte | Carte classique liée à un compte, prépayée avec provision propre, virtuelle temporaire liée à une source | Plafonds bancaires fixes. Budget maximal de carte virtuelle distinct des plafonds | Aucun rôle ne peut modifier les plafonds | À implémenter. Le PUT de plafonds du brouillon contredit la règle validée. |
-| C-LEDGER-01 | Dépôts simulés et traçabilité | AGENT pour le dépôt | Opération autorisée | Tracer les mouvements et conserver les écritures définitives | Aucune modification ou suppression ordinaire d'une écriture définitive | À implémenter. |
+| C-CARD-01 | Provision et plafonds | CLIENT consulte | Carte classique liée à un compte, prépayée avec provision propre, virtuelle temporaire liée à un compte | Plafonds bancaires fixes. Budget maximal de carte virtuelle distinct des plafonds | Aucun rôle ne peut modifier les plafonds | Fondations persistées. Émission et consultation à raccorder. Le PUT du brouillon contredit la règle validée. |
+| C-LEDGER-01 | Dépôts simulés et traçabilité | AGENT pour le dépôt | Opération autorisée | Tracer les mouvements et conserver les écritures définitives | Aucune modification ou suppression ordinaire d'une écriture définitive | Fondation du journal implémentée dans CFL-37. Flux Deposit et monétiques à raccorder. |
 | C-AUD-01 | Audit métier des comptes | Acteur authentifié, consultation future ADMIN | Écriture de succès dans la transaction métier. Refus ou échec après rollback | Événement immuable, liste positive de champs, un succès par premier traitement idempotent | Acteur anonyme traité par la sécurité. Erreur d'audit de succès annule l'opération. Erreur d'audit d'échec préserve l'erreur initiale | Module implémenté. Raccordement métier et consultation HTTP à implémenter. Tests `AuditEventWriterTests` et suite PostgreSQL. |
 
 ## Écarts et décisions ouvertes
@@ -68,6 +68,30 @@ seconde lecture. Un nouvel appel avec la même clé pourra alors le retrouver.
 Les erreurs ne sont pas enregistrées dans les résultats d'idempotence.
 
 ### Consultation, confidentialité et audit
+
+L'historique `GET /api/accounts/{id}/operations` suit C-ACC-03.
+Le CLIENT consulte son compte, l'AGENT les comptes des clients et l'ADMIN
+ne reçoit pas les mouvements. Les comptes ACTIVE, BLOCKED et CLOSED
+restent consultables. Un compte hors périmètre et un compte absent ont
+la même réponse 404. Une lecture AGENT réussie exige l'audit
+`ACCOUNT_OPERATIONS_VIEW` avant restitution. Les refus authentifiés sont
+audités sans contenu financier.
+
+La projection ne lit que les mouvements définitifs de `LedgerEntry`.
+Elle accepte `page` (par défaut 0) et `size` (par défaut 20, de 1 à 100).
+La date décroissante puis l'UUID interne décroissant donnent un ordre
+déterministe. Le total et la page sont lus dans le même instantané.
+Les montants sont en centimes et les dates en UTC. Les champs monétiques
+optionnels ne sont fournis que lorsqu'ils existent. Aucune réservation,
+libération ou clôture à zéro n'est ajoutée à l'historique financier.
+Un historique de ces événements demanderait une projection dédiée.
+Le `409` générique du brouillon ne correspond à aucun conflit de cette
+lecture. Le contrat reste la référence à synchroniser.
+
+Pour des données personnelles réelles, les articles 3, 7 et 23 de la
+[loi 09-08](https://cndp.ma/wp-content/uploads/2023/11/Loi-09-08-Fr.pdf)
+encadrent la proportionnalité, l'accès de la personne à ses données et leur
+sécurité. Les rôles de l'application sont des choix académiques.
 
 - L'article 180 de la loi 103-12 prévoit le secret professionnel bancaire. [Ministère de la Justice](https://adala.justice.gov.ma/api/uploads/2024/03/15/loi%20relative%20aux%20etablissements%20de%20credit%20et%20organismes%20assimiles-1710514746601.pdf#page=67)
 - L'article 3 de la loi 09-08 encadre la finalité et la proportionnalité des données. L'article 23 exige des mesures appropriées de sécurité et de confidentialité. [Texte publié par la CNDP](https://cndp.ma/wp-content/uploads/2023/11/Loi-09-08-Fr.pdf)
@@ -187,8 +211,123 @@ bancaires. Le blocage opérationnel interne, sa durée et les permissions
 AGENT sont des choix CARTATI. La saisie, le nantissement et le gel réglementaire
 restent hors du périmètre académique. [Code de commerce, ministère de la Justice](https://adala.justice.gov.ma/api/uploads/2024/03/01/Code%20de%20commerce_compressed-1709282723074.pdf#page=132) · [Guide CNASNU](https://cnasnu.justice.gov.ma/language/fr/29-06-2022-publication-du-guide-pratique-des-obligations-des-institutions-financieres-et-des-entreprises-et-professions-non-financieres/) · [Arrêté 2539-19, Bulletin officiel n° 6814](https://bomaroc.com/acte/arrete/2539-19)
 
+### Dépôt simulé CFL-36
+
+Un AGENT authentifié peut déposer sur un compte ACTIVE. Les montants sont
+positifs, en MAD et exacts en centimes int64. Le service exécute sous
+READ COMMITTED et verrouille la racine avant son chargement JPA. Le crédit,
+le dépôt immuable, le journal DEPOSIT / CREDIT, l'audit ACCOUNT_DEPOSIT et le
+résultat d'idempotence appartiennent à la même transaction.
+
+**Choix académique complémentaire au contrat, à synchroniser entre équipes.**
+L'identité métier est le couple compte et operationId. Pour le même agent
+et le même contenu, une nouvelle clé est atomiquement associée au 201
+historique, même si le compte est bloqué ou clôturé. Un autre montant ou
+agent sur la même opération retourne IDEMPOTENCY_CONFLICT sans révéler
+le dépôt initial. Un autre compte constitue un autre périmètre.
+
+Le [cahier des charges](https://github.com/CARTATI01/Template-contract/blob/main/docs/Cahier_des_charges_CARTATI.pdf)
+guide les centimes et l'idempotence. Pour une banque réelle, la
+[loi 103-12](https://amdie.gov.ma/wp-content/uploads/2024/01/Loi-103-12.pdf)
+encadre la réception de fonds, la comptabilité et le secret professionnel
+(articles 2, 71 et 180). La [loi 43-05 modifiée](https://acaps.ma/fr/files/loi4305tellequemodifieeetcompleteepdf)
+prévoit la vigilance, la conservation et la déclaration des soupçons pour
+les assujettis. La [loi 09-08](https://www.cndp.ma/wp-content/uploads/2023/11/Loi-09-08-Fr.pdf)
+encadre les données personnelles. La simulation apporte une traçabilité
+technique avec données fictives. La détection et la déclaration AML relèvent
+d'un dispositif de production hors périmètre.
+
+### Journal financier CFL-37
+
+Le journal append-only conserve un mouvement définitif par source de financement
+et opération. `DEPOSIT`, `RECHARGE` et `REFUND` sont des crédits, `CAPTURE`
+est un débit. Les montants sont en MAD, strictement positifs et exacts en
+centimes. Réservation, libération et clôture à zéro ne produisent aucune
+écriture. Les corrections et restitutions de clôture restent hors périmètre.
+Il n'y a ni purge ni API de création. Les seules données journalisées sont
+les références et les attributs nécessaires au mouvement.
+
+L'orchestrateur financier utilise `IdempotencyService.executeReadCommitted`
+sans transaction appelante. Dans le callback, il appelle
+`FundingSourceRepository.findByIdForUpdate` avant de charger la source,
+puis applique le mouvement et enregistre son opération métier.
+`LedgerEntryService.record` exige cette même transaction et vérifie que la
+source provient du verrou de la transaction. Le service n'ouvre aucune
+transaction indépendante. L'audit de succès et le résultat idempotent
+rejoignent la transaction du mouvement. Une erreur annule tous ces effets.
+
+Pour `CAPTURE`, transmettre l'identifiant d'opération et le `transactionId`
+original. La capture intégrale est une précondition de l'orchestrateur
+monétique, seul détenteur du montant autorisé par transaction. Le journal
+refuse une seconde capture pour la même transaction sur la même source.
+Pour `REFUND`, transmettre le `refundId` comme `operationId`, le même
+`transactionId` et l'UUID de la capture d'origine. Sous le verrou existant,
+le journal contrôle la source, la devise, la transaction et le plafond
+cumulé. L'UUID de la capture doit être conservé ou résolu par le futur flux
+monétique. La même instance de source verrouillée est passée au journal.
+
+V14 impose l'unicité locale `(funding_source_id, entry_type, operation_id)`.
+Une collision sur cette contrainte lève `DuplicateLedgerOperationException`
+sans détail SQL. L'orchestrateur traite la collision après rollback.
+V15 limite le compte applicatif à SELECT et INSERT. L'unicité intersources,
+la relation entre identifiant métier et clé HTTP, et les codes de refus
+des collisions financières restent à coordonner avec B et le binôme.
+Restent également à valider les remboursements sur source bloquée ou
+clôturée, l'audit des acteurs interservices et le cutoff du rapprochement.
+
+Le journal est un auxiliaire académique de mouvements, sans comptabilité
+générale en partie double. L'[article 71 de la loi 103-12](https://amdie.gov.ma/wp-content/uploads/2024/01/Loi-103-12.pdf#page=40)
+renvoie au régime sectoriel des établissements de crédit. Le
+[PCEC, chapitre 1, §§ 2, 7 et 9](https://www.finances.gov.ma/Publication/depp/2008/5046_regroupementdupcdeseteblissementsdecredit.pdf)
+décrit la traçabilité, la conservation de l'original et les corrections.
+L'[article 180](https://amdie.gov.ma/wp-content/uploads/2024/01/Loi-103-12.pdf#page=77)
+encadre le secret professionnel. Les dix ans de
+l'[article 22 de la loi 9-88](https://amdie.gov.ma/wp-content/uploads/2024/01/Obligations-comptables-commercants.pdf#page=6)
+relèvent de son régime général. Le projet ne transpose pas cette durée
+automatiquement à son journal ni à ses données personnelles.
+[La CNDP](https://www.cndp.ma/conditions/) rappelle les exigences de
+finalité, de durée proportionnée et de sécurité pour les données réelles.
+
+### Fondations des cartes et des plafonds
+
+Les métadonnées des trois produits sont dans `cards` avec un discriminant.
+La provision prépayée hérite de `FundingSource` et reste indépendante.
+Le catalogue `card_limit_policies` est versionné par produit et niveau
+d'identification et accessible en SELECT au rôle applicatif. La devise du
+périmètre est MAD. V21 alimente le catalogue avec la révision 1.
+`LimitUsage` reste à la charge du binôme.
+
+Les plafonds validés, en centimes MAD, sont 500000/3000000 pour CLASSIC et
+VIRTUAL, 50000/200000 pour PREPAID ANONYMOUS et 200000/1000000 pour
+PREPAID VERIFIED (journalier/mensuel). Les provisions maximales proposées
+sont 100000 et 2000000 respectivement, et le budget maximal à la création
+d'une virtuelle est 500000. Ces maxima restent distincts des plafonds
+de consommation. Le CDC prévoit les catégories de plafonds, sans barème
+chiffré. Ces valeurs sont des choix académiques. Les offres réelles, qui
+peuvent par exemple permettre une personnalisation encadrée, illustrent
+des politiques commerciales. La surveillance des moyens de paiement par
+Bank Al-Maghrib ne fixe pas ces valeurs pour CARTATI.
+[Offre Attijariwafa bank](https://www.attijariwafabank.com/fr/espace-media/actualites/personnalisation-des-services-monetiques)
+· [Offre prépayée Bank of Africa](https://www.bankofafrica.ma/fr/visa-goal-25)
+· [Rapport Bank Al-Maghrib](https://marocpme.gov.ma/wp-content/uploads/2022/12/Rapport-DSSMPIF-2021.pdf#page=59).
+
+Pour la future V3 de `CARTATI_3_Diagrammes_Classes (2).docx`, relever le
+catalogue unique `CardLimitPolicy` versionné, la référence de politique
+portée par Card et la séparation de `LimitUsage`. Le code utilise une
+table carte à discriminant et une provision prépayée héritant de
+`FundingSource`. La V2 n'étant pas disponible dans le dépôt, le
+rapprochement graphique détaillé reste à faire.
+
+L'opposition vise la carte et le blocage opérationnel vise le compte.
+L'émission, la remise au porteur, le CVV, l'opposition, la recharge et la
+restitution ne sont pas encore exposés. Les motifs contrôlés, le traitement
+des opérations en cours et les droits des titulaires restent à valider
+pour les flux concernés. Le niveau ANONYMOUS est un niveau de simulation.
+Les choix de sécurité et raccordements sont décrits dans le
+[guide d'intégration monétique](monetique-integration-guide.md).
+
 ### Autres décisions ouvertes
 
 - Le brouillon HTTP illustre encore l'identifiant client par `CLIENT001` alors que le domaine utilise les UUID du User Service.
-- Les transitions de vérification d'identité ci-dessus correspondent au comportement implémenté. Toute extension et l'exposition définitive du PUT restent à valider.
-- Les règles de rejeu au-delà de la même clé, l'arbitrage capture/reversal, les valeurs de plafonds, les délais interéquipes et l'authentification B–C restent à confirmer. Le périmètre actuel utilise MAD. Aucun plafond de nombre de comptes par client n'est fixé.
+- Le PUT d'identité est activé dans la configuration Docker de développement et désactivé par défaut ailleurs. Seuls ses succès sont mémorisés pour rejeu. Le parcours avec un AGENT et un CLIENT du véritable User Service reste à valider.
+- Les règles de rejeu monétique au-delà de la même clé, l'arbitrage capture/reversal, les fenêtres de consommation des plafonds, les délais interéquipes et l'authentification B–C restent à confirmer. Les barèmes de la révision 1 sont validés pour le périmètre MAD. Aucun plafond de nombre de comptes par client n'est fixé.

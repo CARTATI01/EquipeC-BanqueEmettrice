@@ -7,7 +7,8 @@ import org.slf4j.LoggerFactory;
 
 public enum UniqueConstraint {
     IDENTITY_CLIENT("uk_identity_verifications_client_id"),
-    IDEMPOTENCY_SCOPE("uk_idempotency_records_scope_key");
+    IDEMPOTENCY_SCOPE("uk_idempotency_records_scope_key"),
+    LEDGER_OPERATION("uk_ledger_entries_source_type_operation");
 
     private static final Logger log = LoggerFactory.getLogger(UniqueConstraint.class);
     private static final String UNIQUE_VIOLATION = "23505";
