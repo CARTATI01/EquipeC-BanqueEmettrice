@@ -119,6 +119,7 @@ services:
 
       # Activation du profil Docker
       SPRING_PROFILES_ACTIVE: docker,swagger
+      ISSUER_CARD_BIN: "${ISSUER_CARD_BIN:-}"
       SPRING_APPLICATION_JSON: '{"issuer":{"identity":{"put-enabled":true}}}'
 
       # Connexion PostgreSQL

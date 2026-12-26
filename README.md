@@ -5,6 +5,28 @@
 Le service Spring Boot se trouve dans [`issuer-core-service`](./issuer-core-service).
 Il utilise Java 21, Maven, Spring Data JPA et Flyway.
 
+Avant de démarrer Issuer Core, fournir le BIN académique de simulation.
+La configuration est obligatoire et accepte exactement huit chiffres ASCII.
+Docker Compose transmet la même variable au service.
+
+```powershell
+$env:ISSUER_CARD_BIN = '95040001'
+```
+
+Le générateur produit des candidats PAN internes. Le moteur d'attribution
+et le résolveur restent désactivés avec la configuration standard.
+
+Pour les tests locaux isolés de CFL-62, préparer une base séparée en V26,
+le registre de clés et le manifeste Ed25519 selon le
+[guide monétique](docs/monetique-integration-guide.md#préparation-isolée-des-clés-et-du-manifeste).
+Configurer `PAN_LOCAL_KEY_DIRECTORY`, `PAN_LOCAL_ENVIRONMENT`,
+`PAN_LOCAL_GENERATION` et `PAN_LOCAL_TRUST_KEY` via les deux canaux de
+confiance documentés. Ajouter ensuite l'overlay `compose.pan-local.yml`
+à la configuration de cet environnement isolé. La résolution interne
+requiert aussi `PAN_LOCAL_RESOLUTION_ENABLED=true`. L'overlay ne doit pas
+être appliqué à la base de développement en V13 ni à l'environnement
+partagé avant validation du socle.
+
 Depuis le dossier `issuer-core-service` :
 
 ```shell

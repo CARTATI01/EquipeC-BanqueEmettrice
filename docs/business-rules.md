@@ -24,7 +24,10 @@ Les scénarios interéquipes obligatoires sont listés dans [AGENTS.md](../AGENT
 
 | ID | Description | Acteurs | Préconditions | Comportement | Refus ou exception | État et tests |
 |---|---|---|---|---|---|---|
-| C-BANK-01 | Banque émettrice fictive unique | Équipe C | Ressource de l'Équipe C | Appartenance implicite. Identifiant bancaire et BIN configurés si nécessaires | Valeurs du code bancaire et des BIN à coordonner avec B | Implémentée pour le modèle actuel. |
+| C-BANK-01 | Banque émettrice fictive unique | Équipe C | Ressource de l'Équipe C | Un BIN académique configurable, commun aux trois produits | Enregistrement de la plage côté Switch à coordonner avec B | Génération de candidats PAN implémentée. |
+| C-CARD-PAN-01 | Conservation du PAN sans réattribution | Issuer Core en écriture. Rotation réservée aux opérateurs habilités | PAN canonique de 16 chiffres ASCII | PAN sous AES-256-GCM et empreintes HMAC-SHA-256 versionnées, avec unicité par version commune aux trois produits et conservation après expiration ou clôture | Suspendre les émissions lors des bascules. Exiger la couverture de toutes les cartes par une version HMAC commune. Autoriser au plus dix tentatives d'attribution, chacune dans une transaction distincte | V22 à V24 et attribution transactionnelle implémentées. Émission par produit, raccordement à l'idempotence et rotation opérationnelle à réaliser. |
+| C-CARD-PAN-02 | Résolution interne d'une carte par PAN | Futur service d'autorisation de l'émetteur | PAN canonique valide, politique et clés HMAC vérifiées | Résoudre par les empreintes actives et restituer les seules métadonnées nécessaires à l'autorisation | Refuser une génération obsolète, une clé indisponible, un alias obligatoire absent lorsque détectable ou des résultats divergents | Résolveur et fonction V25 implémentés. Activation subordonnée à la vérification commune des clés et à la couverture des alias. |
+| C-CARD-PAN-03 | Immuabilité des versions cryptographiques | Opérateur distinct pour le registre, Issuer Core en vérification | Manifeste Ed25519 authentique, ancre indépendante, liaison inscrite dans V26 | Un UUID reste lié à un environnement, un usage et un matériel uniques. Attribution et résolution utilisent les mêmes octets vérifiés | Refuser les clés divergentes, les manifestes altérés et toute tentative de réattribution | Vérification locale implémentée. Déploiement partagé, restauration et rotation opérationnelle à valider avec le socle. |
 | C-ID-01 | Vérification d'identité simulée | AGENT | Client existant de rôle CLIENT | Sans décision, UNVERIFIED. Transitions implémentées vers VERIFIED ou REJECTED, puis REJECTED vers VERIFIED. Tracer agent et date | CLIENT et ADMIN interdits. VERIFIED vers REJECTED refusée | Domaine et service implémentés. Exposition du PUT sous activation. `IdentityVerificationTests`, `IdentityVerificationServiceTests`, `DelegatedSecurityTests`. |
 | C-FUND-01 | Solde et réservations | Futur service financier habilité | MAD au périmètre actuel, montant positif exact | Disponible = comptable − réservé. Crédit et réservation sur ACTIVE. Capture et libération sur ACTIVE ou BLOCKED dans la limite du réservé | Aucun découvert, fonds insuffisants, débordement et opération sur CLOSED refusés | Implémentée. `FundingSourceTests`. |
 | C-ACC-01 | Ouverture et numérotation | AGENT | Client existant de rôle CLIENT, statut effectif ACTIVE, identité VERIFIED | Plusieurs comptes possibles, compte actif à zéro, numéro fictif CPT- à douze chiffres issu d'une séquence sans cycle | Client inéligible, clé réutilisée pour une autre cible ou séquence épuisée | Implémentée et exposée dans Issuer Core. Raccordement Gateway à valider. `BankAccountServiceTests`, `BankAccountControllerTests` et suite PostgreSQL. |
@@ -289,6 +292,15 @@ automatiquement à son journal ni à ses données personnelles.
 finalité, de durée proportionnée et de sécurité pour les données réelles.
 
 ### Fondations des cartes et des plafonds
+
+CFL-62 utilise le BIN académique `95040001` pour CLASSIC, PREPAID et
+VIRTUAL. La propriété `issuer.card.bin` (`ISSUER_CARD_BIN` en environnement)
+exige exactement huit chiffres ASCII et ne possède aucune valeur implicite.
+Chaque candidat contient le BIN, sept chiffres produits par SecureRandom,
+puis le chiffre de contrôle Luhn. Les zéros initiaux sont conservés.
+Le générateur interne ne réserve aucun numéro. La persistance protégée et
+l'unicité transactionnelle feront l'objet de l'étape suivante. Aucun
+parcours d'émission n'utilise encore le générateur.
 
 Les métadonnées des trois produits sont dans `cards` avec un discriminant.
 La provision prépayée hérite de `FundingSource` et reste indépendante.

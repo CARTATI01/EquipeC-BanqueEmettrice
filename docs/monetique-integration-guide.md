@@ -39,18 +39,247 @@ allouer des nonces uniques par clé entre tous les processus et après
 redémarrage. Une implémentation mémoire est réservée aux tests.
 L'empreinte HMAC-SHA-256 utilise une clé distincte. La rotation
 doit préserver le contrôle des doublons pendant le recouvrement des
-versions. Le stockage, le fournisseur de clés et la résolution du PAN
-ne sont pas raccordés. Garder séparées les clés AES, HMAC, JWE et JWT.
+versions. Les tables sont disponibles après V22 et V23. Le résolveur
+interne et sa recherche ciblée V25 sont disponibles pour les tests.
+Le fournisseur de clés vérifiées et le raccordement opérationnel restent à valider.
+Garder séparées les clés AES, HMAC, JWE et JWT.
 Effacer les octets déchiffrés dès la fin du traitement autorisé.
 Aucune valeur sensible dans les erreurs, logs, audits ou snapshots.
 
 Le contrat externe prévoit JWE Compact avec RSA-OAEP-256 et A256GCM.
-Seul C déchiffre. La plage BIN de test, la canonisation du PAN, le
+Seul C déchiffre. Pour CFL-62, `PanGenerator.generateCandidate()` produit
+un PAN académique de 16 chiffres (BIN de huit chiffres, sept chiffres
+individuels et un chiffre Luhn). Le BIN de simulation `95040001` est commun
+aux trois produits et doit être fourni dans `ISSUER_CARD_BIN`.
+`PanLuhn.isValid` vérifie le format et le chiffre de contrôle. L'émission
+transactionnelle et l'enregistrement de la plage côté Switch restent à
+raccorder. La canonisation du PAN dans le flux JWE, le
 CVV non conservé et sa validation, le canal de remise, la rotation et
 l'authentification des services restent à coordonner. Les contrôles
 s'inspirent de PCI DSS 4.0.1, du secret professionnel de la loi 103-12
 et de la confidentialité de la loi 09-08. Ils n'établissent ni une
 qualification PCI ni un dispositif réglementaire AML complet.
+
+### Persistance et rotation du PAN
+
+`CardPanRepository` insère la protection puis les empreintes dans une
+transaction déjà active. Le compte applicatif dispose uniquement d'INSERT
+sur ces tables. La lecture sécurisée et les privilèges opérateur pour la
+rotation seront définis séparément. Le rôle Flyway conserve la propriété
+des tables. Les clés de développement seront injectées par fichiers protégés.
+
+`CardPanAttribution.execute` ouvre une transaction READ COMMITTED pour
+chaque tentative. `Attempt.assign` génère le candidat et fournit seulement
+ses quatre derniers chiffres à la fabrique de la carte. La carte, la
+protection et toutes les empreintes obligatoires sont insérées dans cette
+transaction. Seule une violation SQLState `23505` sur
+`uk_card_pan_fingerprint`, pendant l'insertion des empreintes, déclenche un
+nouveau candidat après rollback. Après dix collisions, l'opération échoue
+avec une erreur interne générique.
+
+Le futur service d'émission devra vérifier le rejeu d'idempotence dans le
+callback de la tentative avant d'appeler `assign`. Les écritures financières,
+l'audit de succès et le snapshot devront rejoindre cette même transaction.
+`IdempotencyService.executeReadCommitted` ouvre actuellement sa propre
+transaction et ne peut donc pas être imbriqué ici. Prévoir un raccordement
+qui rejoint la transaction de la tentative, puis relit le gagnant après
+rollback si la clé d'idempotence entre en conflit. Reporter les effets
+externes après le commit. Le callback peut être rejoué et doit laisser
+remonter les erreurs de persistance sans essayer de continuer la transaction.
+Avant l'émission, vérifier aussi la configuration des journaux PostgreSQL.
+Les détails d'une violation d'unicité peuvent contenir l'empreinte en hexadécimal.
+Coordonner `log_error_verbosity=terse` et la désactivation de la
+journalisation des paramètres (`log_parameter_max_length=0` et
+`log_parameter_max_length_on_error=0`) avec l'administrateur du socle.
+Valider les réglages effectifs et les collecteurs de logs avec une collision
+fictive avant l'activation.
+
+L'unicité SQL s'applique dans une version HMAC. Suspendre et drainer les
+émissions pour changer les versions obligatoires. Bloquer les instances dont
+la configuration ne correspond pas à la version de configuration active,
+y compris après restauration. Pendant la coexistence, inscrire les deux
+empreintes et compléter l'existant. Avant d'abandonner l'ancienne version,
+vérifier la couverture de toutes les cartes, y compris expirées et clôturées.
+Pour les éventuelles cartes héritées non protégées, suspendre l'activation
+de l'émission jusqu'à résolution avec une source de PAN autorisée.
+
+### Clés et nonces en développement isolé
+
+La migration PostgreSQL V24 crée la politique, ses registres de versions et
+le compteur. La politique est vide à l'installation. Le compte applicatif
+peut appeler la fonction de lecture verrouillée et consommer une valeur de
+la séquence. Il ne peut ni modifier la politique ni réinitialiser le compteur.
+H2 reste disponible pour les autres fonctionnalités.
+
+Activer la préparation avec `ISSUER_CARD_CRYPTO_ENABLED=true`, le chemin
+absolu `ISSUER_CARD_CRYPTO_KEY_DIRECTORY` et l'UUID approuvé dans
+`ISSUER_CARD_CRYPTO_GENERATION`. Le répertoire doit être monté en lecture
+seule et réservé au processus. Utiliser des fichiers binaires de 32 octets
+`aes-<uuid>.key` et `hmac-<uuid>.key` avec des clés générées indépendamment
+par usage et environnement. Sous POSIX, les fichiers doivent être privés.
+Sous Windows, l'opérateur doit vérifier les ACL du répertoire et des
+fichiers avant activation. Garder les secrets hors du dépôt et des
+sauvegardes de la base. Un UUID désigne toujours le même matériel.
+
+L'opérateur habilité insère la politique initiale par `INSERT`, puis change
+les versions par `UPDATE` avec une génération neuve. Conserver les
+registres de générations et de clés AES. La préparation lit la politique
+avec `FOR SHARE` dans la transaction d'émission. Une bascule par
+`UPDATE` attend sa fin. L'application doit stocker le résultat de
+`PanCryptography.prepare` dans cette même transaction. Une ancienne
+génération, une politique absente ou un fichier manquant bloque le traitement.
+
+Les nonces sont encodés sur 12 octets avec quatre octets fixes et huit
+octets de compteur. Une séquence PostgreSQL unique, sans cycle, évite les
+recouvrements même entre clés. L'allocation est validée dans une transaction
+distincte avec `synchronous_commit=on` avant le chiffrement. Le serveur
+doit avoir `fsync=on`. L'attribution réserve une capacité maximale de la
+moitié de `spring.datasource.hikari.maximum-pool-size` par instance
+(minimum deux connexions dans le pool, dix par défaut). Elle refuse
+immédiatement une attribution excédentaire sans ouvrir de transaction.
+Ce plafond évite que les seules attributions occupent toutes les connexions
+nécessaires aux réservations de nonce. Dimensionner le pool et la capacité
+PostgreSQL pour le trafic des autres fonctionnalités et toutes les instances.
+Un rollback métier ne récupère jamais le nonce. Interdire tout `setval`,
+redémarrage de séquence ou partage d'une clé avec une autre base active.
+L'épuisement du compteur bloque les écritures.
+
+**Restauration et promotion PostgreSQL.** Avant de connecter un environnement
+restauré ou un réplica dont la borne durable est incertaine, arrêter les
+émetteurs et bloquer leur accès à la base cible. Révoquer les anciens
+identifiants de connexion d'émission sur la cible et arrêter tout processus
+susceptible d'accéder à l'ancienne clé en écriture. Provisionner une clé AES
+fraîche avec un UUID neuf et une génération neuve, actualiser la configuration
+des seuls émetteurs autorisés, puis rétablir les accès. Les anciennes clés
+restent réservées au déchiffrement autorisé. Un instantané de la base ne peut
+pas détecter seul le recul de sa séquence. En l'absence de preuve sur la
+borne ou de nouvelle clé, maintenir les écritures bloquées.
+
+### Résolution interne du PAN
+
+`PanCardResolver.resolve(byte[])` consomme le buffer fourni et l'efface
+en sortie, succès ou erreur. Appeler le résolveur avant la transaction
+d'autorisation. Il valide Luhn, verrouille la politique pendant la recherche
+et interroge les deux versions éventuelles dans une seule requête SQL.
+La fonction V25 retourne uniquement l'UUID associé à une version active
+et une empreinte. Aucun droit de lecture des tables cryptographiques
+n'est accordé au rôle applicatif.
+
+Le résultat contient l'UUID, le type, le statut, la date d'expiration,
+la source de financement, l'UUID de politique et, pour les cartes virtuelles,
+l'échéance, le budget, l'usage unique et la restriction marchand.
+Recharger les états mutables sous les verrous de la transaction
+d'autorisation. Le résultat est un instantané de consultation.
+
+Un résultat vide signifie qu'aucun des alias recherchés n'a été trouvé.
+Pendant le rattrapage, le primaire doit rester la version de couverture
+commune. Un résultat primaire sans alias secondaire est admis. Un alias
+secondaire seul signale une absence d'alias obligatoire. Deux UUID différents
+signalent une incohérence. Après retrait de l'ancienne version, une carte sans
+empreinte active est indiscernable d'un PAN inconnu par cette recherche.
+Vérifier donc la couverture intégrale avant toute bascule. La politique absente,
+une génération obsolète, une clé non vérifiable ou une défaillance de la
+recherche provoquent une erreur technique contrôlée. Les codes externes
+restent à confirmer avec les équipes.
+
+`ManifestPanKeys` implémente `VerifiedPanHmacKeys` et fournit également
+le matériel AES pour l'attribution. Le résolveur vérifie la liaison AES
+de la politique sans déchiffrer de PAN. La vérification Ed25519 utilise
+une clé publique distribuée indépendamment du montage. Le manifeste lie
+l'environnement et la génération à chaque triplet usage, UUID, contrôle.
+V26 impose une deuxième vérification, contre un registre PostgreSQL
+append-only. Le rôle applicatif accède uniquement à une fonction de
+comparaison booléenne. Un manifeste valide et ses fichiers modifiés
+ne peuvent pas réattribuer un UUID enregistré.
+
+### Préparation isolée des clés et du manifeste
+
+La personne 1 de l'équipe C détient la clé de signature locale et
+provisionne le registre via un compte opérateur séparé. Préparer hors
+du dépôt trois emplacements à ACL distinctes pour la clé privée de
+signature, les fichiers opérationnels et les copies de sauvegarde
+protégées. Distribuer la clé publique par la configuration de confiance,
+hors du répertoire monté. Préparer chaque version une seule fois et
+générer des clés AES et HMAC indépendantes de 32 octets avec un CSPRNG
+(`openssl rand -out <fichier> 32`). Ne jamais relever leur contenu.
+
+Le manifeste `manifest.txt` est en ASCII avec LF final. Sa première ligne
+est `CARTATI PAN KEYS 1`, suivie de `environment <nom>` et
+`generation <uuid>`, puis d'une ligne `<aes|hmac> <uuid> <contrôle hex minuscule>`
+par clé. Un UUID ne peut apparaître qu'une fois. Le contrôle est
+SHA-256 calculé sur la chaîne ASCII concaténant les lignes
+`CARTATI/PAN/KEY-BINDING/1`, environnement, usage et UUID, chacune terminée
+par LF, suivies des 32 octets de la clé binaire. Ce contrôle suppose
+des clés aléatoires de haute entropie. L'authenticité est fournie
+par la signature Ed25519 et le registre indépendant.
+Calculer et transférer ces valeurs par fichiers protégés, avec des
+paramètres SQL liés. Ne pas les afficher ni les inclure dans une commande
+enregistrée dans l'historique du shell.
+
+Sur le poste de signature uniquement, utiliser `openssl genpkey -algorithm
+ED25519 -out <clé-privée>` puis `openssl pkeyutl -sign -rawin -inkey
+<clé-privée> -in manifest.txt -out manifest.sig`. L'ancre attendue est le
+SPKI DER de la clé publique encodé en Base64 sur une ligne. L'export peut
+être obtenu avec `openssl pkey -in <clé-privée> -pubout -outform DER` suivi
+de l'encodage Base64. Le montage contient uniquement le manifeste signé
+et les fichiers `aes-<uuid>.key` et `hmac-<uuid>.key`.
+
+Appliquer V26 avec Flyway sur la **base isolée**. Le DBA provisionne
+un compte opérateur sans héritage depuis le compte Flyway ni depuis
+le compte applicatif. Il lui accorde CONNECT sur la base et USAGE sur
+le schéma si nécessaire, puis uniquement
+`GRANT INSERT ON public.pan_key_bindings TO issuer_core_pan_operator`.
+Inscrire par requête paramétrée `INSERT INTO public.pan_key_bindings
+(key_id, environment, key_usage, control_value) VALUES (?, ?, ?, ?)`.
+La politique V24 est mise à jour séparément par son propriétaire selon
+la procédure de bascule. Conserver un inventaire append-only des
+associations hors des sauvegardes PostgreSQL restaurables.
+
+Le fichier `compose.pan-local.yml` est un overlay opt-in destiné à une
+base isolée déjà provisionnée. Le Compose standard garde l'attribution
+et la résolution désactivées. L'overlay monte les fichiers en lecture
+seule et prend l'ancre publique de la configuration de confiance.
+Le Compose standard nomme le conteneur Issuer Core et publie un port fixe.
+Pour plusieurs conteneurs locaux, définir des noms et ports distincts
+dans un déploiement isolé qui partage la même base et les mêmes artefacts
+de confiance. Les tests multi-instances utilisent deux contextes et
+deux pools indépendants sur un PostgreSQL commun.
+`PAN_LOCAL_RESOLUTION_ENABLED` active explicitement le bean interne.
+Une signature, un format, un environnement ou une génération invalide
+empêche le démarrage de ce profil. Une clé absente ou divergente bloque
+l'opération au premier usage, avant réservation de nonce ou recherche
+d'empreinte. Le matériel servi est construit à partir des octets déjà
+vérifiés, sans relecture du fichier pour l'utiliser.
+
+### Restauration et remplacement de l'ancre
+
+Avant toute promotion ou restauration, fermer les accès en écriture
+et en résolution. Comparer le registre restauré à l'inventaire indépendant.
+Réimporter les associations manquantes à l'identique et refuser tout
+conflit d'UUID. Sans inventaire fiable, maintenir l'arrêt. Ne jamais
+réattribuer un UUID ni considérer une sauvegarde ancienne comme une
+preuve de non-réutilisation. Appliquer aussi la procédure V24 de clé AES
+neuve si la borne du compteur n'est pas prouvée. Un propriétaire de base
+ou un superutilisateur peut désactiver les protections SQL. La copie
+indépendante et la séparation des pouvoirs sont donc obligatoires.
+
+Pour remplacer l'ancre Ed25519, suspendre les deux usages, générer une
+nouvelle paire hors conteneur et préparer une nouvelle génération de
+politique avec les mêmes UUID de clés. Signer le manifeste de cette
+génération avec la nouvelle clé et distribuer l'ancre publique par le
+canal indépendant. Basculer la politique, redémarrer toutes les instances
+à partir de la configuration approuvée, vérifier les liaisons actives
+et retirer l'ancienne ancre avant de rouvrir les accès. Conserver les UUID
+et le registre. La personne responsable pour le partagé, la procédure de
+révocation et le fournisseur hors développement restent à valider
+avec le socle.
+
+Les conditions avant émission restent la cohérence des clés entre instances,
+la rotation complète et sa couverture, le dimensionnement du pool,
+l'idempotence transactionnelle et la confidentialité des journaux PostgreSQL
+jusqu'au collecteur.
+Vérifier aussi les traces de paramètres Spring JDBC et la capture des
+paramètres SQL par l'APM avant le raccordement opérationnel.
 
 ## Plafonds et tests
 

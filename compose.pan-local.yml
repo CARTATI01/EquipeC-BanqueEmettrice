@@ -1,0 +1,17 @@
+# Explicit opt-in overlay for an isolated development database provisioned through V26.
+services:
+  issuer-core-service:
+    environment:
+      ISSUER_CARD_CRYPTO_ENABLED: "true"
+      ISSUER_CARD_CRYPTO_RESOLUTION_ENABLED: "${PAN_LOCAL_RESOLUTION_ENABLED:-false}"
+      ISSUER_CARD_CRYPTO_KEY_DIRECTORY: /run/cartati/pan-keys
+      ISSUER_CARD_CRYPTO_ENVIRONMENT: "${PAN_LOCAL_ENVIRONMENT:?Specify the isolated environment}"
+      ISSUER_CARD_CRYPTO_GENERATION: "${PAN_LOCAL_GENERATION:?Specify the provisioned generation}"
+      ISSUER_CARD_CRYPTO_TRUST_KEY: "${PAN_LOCAL_TRUST_KEY:?Supply the independently distributed public key}"
+    volumes:
+      - type: bind
+        source: "${PAN_LOCAL_KEY_DIRECTORY:?Specify the protected directory outside the repository}"
+        target: /run/cartati/pan-keys
+        read_only: true
+        bind:
+          create_host_path: false

@@ -29,6 +29,7 @@ logging:
     org.hibernate.engine.jdbc.spi.SqlExceptionHelper: "OFF"
     org.hibernate.orm.jdbc.bind: "OFF"
     org.hibernate.orm.jdbc.extract: "OFF"
+    org.springframework.jdbc.core.StatementCreatorUtils: "OFF"
     org.springframework.transaction.support.TransactionTemplate: "OFF"
 
 management:

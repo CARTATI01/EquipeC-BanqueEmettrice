@@ -17,7 +17,9 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 
-@SpringBootTest(properties = {"eureka.client.enabled=false", "spring.cloud.discovery.enabled=false"})
+@SpringBootTest(properties = {
+        "eureka.client.enabled=false", "spring.cloud.discovery.enabled=false", "issuer.card.bin=01234567"
+})
 @AutoConfigureMockMvc
 @ActiveProfiles({"local", "swagger"})
 class IssuerOpenApiTests extends IsolatedH2IntegrationTest {

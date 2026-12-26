@@ -48,6 +48,7 @@ public class VirtualCard extends Card {
     public Instant getExpiresAt() { return expiresAt; }
     public BigDecimal getMaxAmount() { return BigDecimal.valueOf(maxAmountCents, 2); }
     public boolean isSingleUse() { return singleUse; }
+    public String getAllowedMerchantId() { return allowedMerchantId; }
     public boolean permitsMerchant(String merchantId) {
         return allowedMerchantId == null || allowedMerchantId.equals(merchantId);
     }
