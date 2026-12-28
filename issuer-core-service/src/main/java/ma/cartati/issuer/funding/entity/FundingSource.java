@@ -116,6 +116,17 @@ public abstract class FundingSource {
         status = FundingSourceStatus.CLOSED;
     }
 
+    protected final BigDecimal settleAndClose() {
+        requireStatus(FundingSourceStatus.ACTIVE);
+        if (reservedAmount.signum() != 0) {
+            throw new IllegalStateException("Settlement requires zero reservations");
+        }
+        BigDecimal amount = bookedBalance;
+        bookedBalance = BigDecimal.ZERO.setScale(2);
+        status = FundingSourceStatus.CLOSED;
+        return amount;
+    }
+
     private static BigDecimal positiveAmount(BigDecimal amount) {
         if (amount == null || amount.signum() <= 0 || amount.compareTo(MAX_AMOUNT) > 0) {
             throw new IllegalArgumentException("Amount must be positive and fit in int64 cents");

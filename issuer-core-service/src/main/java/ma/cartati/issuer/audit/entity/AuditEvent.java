@@ -106,9 +106,20 @@ public class AuditEvent {
             throw new IllegalArgumentException("Invalid audit business reason");
         }
         this.businessReasonCode = businessReason;
-        AuditResourceType expectedResource = (action == AuditAction.ACCOUNT_OPENING && outcome != AuditOutcome.SUCCESS)
-                || action == AuditAction.ACCOUNT_LIST_VIEW
-                ? AuditResourceType.CLIENT : AuditResourceType.BANK_ACCOUNT;
+        AuditResourceType expectedResource = switch (action) {
+            case CARD_ISSUANCE, CARD_RECHARGE, CARD_OPPOSITION, CARD_CLOSURE, CARD_REVEAL, CARD_VIEW, CARD_PREPAID_BALANCE_VIEW ->
+                    AuditResourceType.CARD;
+            case ACCOUNT_LIST_VIEW, CARD_LIST_VIEW -> AuditResourceType.CLIENT;
+            case ACCOUNT_OPENING -> outcome == AuditOutcome.SUCCESS
+                    ? AuditResourceType.BANK_ACCOUNT : AuditResourceType.CLIENT;
+            default -> AuditResourceType.BANK_ACCOUNT;
+        };
+        if ((action == AuditAction.CARD_ISSUANCE || action == AuditAction.CARD_RECHARGE
+                || action == AuditAction.CARD_OPPOSITION || action == AuditAction.CARD_CLOSURE
+                || action == AuditAction.CARD_REVEAL)
+                && outcome != AuditOutcome.SUCCESS) {
+            throw new IllegalArgumentException("Card audit requires a successful outcome");
+        }
         if (resourceType != expectedResource) {
             throw new IllegalArgumentException("Audit resource does not match action and outcome");
         }

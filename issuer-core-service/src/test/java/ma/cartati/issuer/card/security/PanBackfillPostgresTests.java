@@ -221,6 +221,10 @@ class PanBackfillPostgresTests {
                     card, aes.toString(), encrypted.nonce(), encrypted.ciphertextAndTag());
             admin.update("INSERT INTO card_pan_fingerprints VALUES (?, ?, ?, ?)",
                     UUID.randomUUID(), card, primary.toString(), fingerprint);
+            if (prepaid && status.equals("CLOSED")) {
+                admin.update("UPDATE funding_sources SET status = 'CLOSED' WHERE id = ?", funding);
+                admin.update("INSERT INTO card_closures VALUES (?, ?, 'BANK_INITIATIVE', now())", card, holder);
+            }
         });
         return new Seed(card, status, pan, encrypted, fingerprint);
     }

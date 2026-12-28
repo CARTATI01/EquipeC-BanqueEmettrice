@@ -2,6 +2,7 @@ package ma.cartati.issuer.card.entity;
 
 import jakarta.persistence.*;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.Objects;
@@ -12,6 +13,7 @@ import ma.cartati.issuer.card.enums.CardType;
 @Entity
 @DiscriminatorValue("VIRTUAL")
 public class VirtualCard extends Card {
+    public static final Duration MAX_VALIDITY = Duration.ofHours(24);
     @Column(updatable = false)
     private Instant expiresAt;
     @Column(updatable = false)
@@ -36,7 +38,8 @@ public class VirtualCard extends Card {
         } catch (ArithmeticException failure) {
             throw new IllegalArgumentException("Virtual budget must be exact in int64 cents", failure);
         }
-        if (!expiresAt.isAfter(issuedAt) || cents <= 0 || maxAmount.compareTo(policy.getVirtualBudgetMax()) > 0
+        if (!expiresAt.isAfter(issuedAt) || expiresAt.isAfter(issuedAt.plus(MAX_VALIDITY))
+                || cents <= 0 || maxAmount.compareTo(policy.getVirtualBudgetMax()) > 0
                 || (allowedMerchantId != null && allowedMerchantId.isBlank())) {
             throw new IllegalArgumentException("Invalid virtual card restrictions");
         }
@@ -51,6 +54,10 @@ public class VirtualCard extends Card {
     public String getAllowedMerchantId() { return allowedMerchantId; }
     public boolean permitsMerchant(String merchantId) {
         return allowedMerchantId == null || allowedMerchantId.equals(merchantId);
+    }
+    @Override
+    public boolean isExpiredAt(Instant instant) {
+        return super.isExpiredAt(instant) || !instant.isBefore(expiresAt);
     }
     @Override
     public CardType getType() { return CardType.VIRTUAL; }

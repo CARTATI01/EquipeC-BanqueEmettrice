@@ -3,6 +3,7 @@ package ma.cartati.issuer.card.entity;
 import jakarta.persistence.*;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.Objects;
 import java.util.UUID;
 import ma.cartati.issuer.account.entity.BankAccount;
@@ -81,4 +82,23 @@ public abstract class Card {
     public CardStatus getStatus() { return status; }
     public CardLimitPolicy getPolicy() { return policy; }
     public String getMaskedPan() { return "************" + last4; }
+
+    public boolean isExpiredAt(Instant instant) {
+        return getStatus() == CardStatus.EXPIRED
+                || LocalDate.ofInstant(instant, ZoneOffset.UTC).isAfter(expirationDate);
+    }
+
+    public void oppose(Instant instant) {
+        if (status != CardStatus.ACTIVE || isExpiredAt(instant)) {
+            throw new IllegalStateException("Card is not eligible for opposition");
+        }
+        status = CardStatus.BLOCKED;
+    }
+
+    public void close() {
+        if (status != CardStatus.ACTIVE && status != CardStatus.BLOCKED && status != CardStatus.EXPIRED) {
+            throw new IllegalStateException("Card is not eligible for closure");
+        }
+        status = CardStatus.CLOSED;
+    }
 }

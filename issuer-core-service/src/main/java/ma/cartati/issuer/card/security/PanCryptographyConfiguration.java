@@ -7,6 +7,7 @@ import ma.cartati.issuer.card.repository.CardRepository;
 import ma.cartati.issuer.card.service.CardPanAttribution;
 import ma.cartati.issuer.card.service.PanGenerator;
 import ma.cartati.issuer.idempotency.service.IdempotencyService;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
@@ -17,6 +18,12 @@ import org.springframework.transaction.PlatformTransactionManager;
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(prefix = "issuer.card.crypto", name = "enabled", havingValue = "true")
 public class PanCryptographyConfiguration {
+
+    @Bean
+    CardVerificationService cardVerificationService(JdbcTemplate jdbc, ManifestPanKeys keys,
+            ObjectProvider<PanCardResolver> resolver, @Value("${issuer.card.crypto.environment:}") String environment) {
+        return new CardVerificationService(jdbc, environment, resolver, new SoftwareCardVerification(keys));
+    }
 
     @Bean
     CardPanAttribution cardPanAttribution(PanGenerator generator, PanCryptography cryptography,

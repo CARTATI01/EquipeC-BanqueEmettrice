@@ -24,7 +24,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 final class ManifestPanKeys implements KeyMaterial, VerifiedPanHmacKeys {
 
     private static final Pattern ENVIRONMENT = Pattern.compile("[a-z][a-z0-9-]{0,31}");
-    private static final Pattern ENTRY = Pattern.compile("(aes|hmac) [0-9a-f-]{36} [0-9a-f]{64}");
+    private static final Pattern ENTRY = Pattern.compile("(aes|hmac|cvv) [0-9a-f-]{36} [0-9a-f]{64}");
     private static final int MAX_MANIFEST_BYTES = 65536;
 
     private final JdbcTemplate jdbc;
@@ -108,6 +108,15 @@ final class ManifestPanKeys implements KeyMaterial, VerifiedPanHmacKeys {
                             "SELECT public.matches_pan_key_binding(?, ?, ?, ?)", Boolean.class,
                             version, environment, usage, binding.control()))) {
                 throw unavailable();
+            }
+            if ("cvv".equals(usage)) {
+                for (var entry : bindings.entrySet()) {
+                    var other = entry.getValue();
+                    if (!entry.getKey().equals(version) && MessageDigest.isEqual(other.control(),
+                            control(material, environment, other.usage(), entry.getKey()))) {
+                        throw unavailable();
+                    }
+                }
             }
             byte[] verified = material;
             material = null;

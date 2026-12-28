@@ -53,7 +53,9 @@ class IssuerOpenApiTests extends IsolatedH2IntegrationTest {
         assertThat(paths.fieldNames()).toIterable().containsExactlyInAnyOrder("/api/accounts",
                 "/api/accounts/me", "/api/accounts/{id}", "/api/accounts/{id}/balance", "/api/clients/{id}/identity",
                 "/api/accounts/{id}/block", "/api/accounts/{id}/unblock", "/api/accounts/{id}/deposits",
-                "/api/accounts/{id}/operations");
+                "/api/accounts/{id}/operations",
+                "/api/cards", "/api/cards/me", "/api/cards/{id}", "/api/cards/{id}/prepaid-balance",
+                "/api/cards/{id}/block", "/api/cards/{id}/closure", "/api/cards/{id}/recharges");
         assertThat(paths.path("/api/accounts").fieldNames()).toIterable().containsExactlyInAnyOrder("get", "post");
         for (String path : List.of("/api/accounts/me", "/api/accounts/{id}", "/api/accounts/{id}/balance")) {
             assertThat(paths.path(path).fieldNames()).toIterable().containsExactly("get");

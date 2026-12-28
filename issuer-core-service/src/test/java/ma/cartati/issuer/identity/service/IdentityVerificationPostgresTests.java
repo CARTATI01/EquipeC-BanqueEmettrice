@@ -64,6 +64,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.crypto.spec.SecretKeySpec;
 import ma.cartati.issuer.account.entity.BankAccount;
 import ma.cartati.issuer.account.controller.BankAccountController;
@@ -159,7 +160,11 @@ import org.testcontainers.containers.PostgreSQLContainer;
         AuditEventWriter.class, AuditEventReader.class, AuditEventRepository.class,
         BankAccountService.class, BankAccountConfiguration.class, BankAccountConsultation.class,
         BankAccountStatusOperations.class, BankAccountClosure.class, LedgerEntryRepository.class, LedgerEntryService.class,
-        DepositRepository.class, DepositService.class, CardPanRepository.class, PanCryptographyConfiguration.class})
+        DepositRepository.class, DepositService.class, CardPanRepository.class, PanCryptographyConfiguration.class,
+        ma.cartati.issuer.card.recharge.RechargeRepository.class, ma.cartati.issuer.card.recharge.RechargeService.class,
+        ma.cartati.issuer.card.service.CardConsultation.class, ma.cartati.issuer.card.service.CardOppositionService.class,
+        ma.cartati.issuer.card.repository.CardOppositionRepository.class,
+        ma.cartati.issuer.card.service.CardClosureService.class, ma.cartati.issuer.card.repository.CardClosureRepository.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @ExtendWith(OutputCaptureExtension.class)
 class IdentityVerificationPostgresTests {
@@ -178,6 +183,8 @@ class IdentityVerificationPostgresTests {
     private static final UUID PAN_AES = UUID.randomUUID();
     private static final UUID PAN_HMAC_PRIMARY = UUID.randomUUID();
     private static final UUID PAN_HMAC_SECONDARY = UUID.randomUUID();
+    private static final UUID CVV_VERSION = UUID.randomUUID();
+    private static final UUID NEXT_CVV_VERSION = UUID.randomUUID();
     private static final String PAN_ENV = "test-local";
     private static final java.security.KeyPair PAN_SIGNER = PanManifestFixture.signer();
 
@@ -231,6 +238,172 @@ class IdentityVerificationPostgresTests {
 
     @Autowired
     private CardLimitPolicyRepository cardPolicies;
+
+    @Autowired
+    private ma.cartati.issuer.card.repository.CardRevealRequestRepository revealRequests;
+
+    @Autowired
+    private org.springframework.context.ApplicationContext revealContext;
+
+    @Test
+    void revealsEachProductOnceWithTheApplicationRole(CapturedOutput output) throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID holder = verifiedOpeningClient(agent);
+        UUID account = fundedVirtualAccount(holder);
+        allowOpening(agent, holder);
+        var clock = Clock.systemUTC();
+        var issuance = new ma.cartati.issuer.card.service.CardIssuanceService(openingAccess, fundingSources,
+                repository, cardPolicies, panAttribution, classicIdempotency, auditWriter, cardVerification,
+                prepaidBalances, new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules(), clock, 5);
+        var sequence = new AtomicInteger(30991);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i ->
+                candidate(sequence.getAndIncrement()).getBytes(StandardCharsets.US_ASCII));
+        var ids = new java.util.ArrayList<UUID>();
+        asAuditActor(agent, "AGENT", () -> {
+            ids.add(issuance.issueClassic(account, "reveal-classic-fixture").id());
+            ids.add(issuance.issuePrepaid(holder, IdentificationLevel.VERIFIED, "reveal-prepaid-fixture").id());
+        });
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(
+                new AccountOpeningAccess.Actor(holder, "CLIENT", "ACTIVE")));
+        asAuditActor(holder, "CLIENT", () -> ids.add(issuance.issueVirtual(
+                account, 100, false, clock.instant().plusSeconds(3600), null, "reveal-virtual-fixture").id()));
+
+        var users = org.mockito.Mockito.mock(ma.cartati.issuer.integration.UserServiceClient.class);
+        var service = revealService(users, auditWriter, clock);
+        asAuditActor(holder, "CLIENT", () -> {
+            for (int i = 0; i < ids.size(); i++) {
+                UUID card = ids.get(i);
+                var ticket = service.create(card);
+                var result = service.consume(card, ticket.requestId(), "fictional-bearer", "fictional-password".toCharArray());
+                assertThat(result.pan().equals(candidate(30991 + i))).isTrue();
+                assertThat(result.cvv().matches("[0-9]{3}")).isTrue();
+                assertThat(result.toString()).isEqualTo("Details[redacted]");
+                assertThatThrownBy(() -> service.consume(card, ticket.requestId(),
+                        "fictional-bearer", "fictional-password".toCharArray()))
+                        .hasMessage("CARD_REVEAL_REQUEST_UNUSABLE");
+                assertThat(jdbc.queryForList("SELECT * FROM public.read_reveal_pan(?, ?)",
+                        ticket.requestId(), holder)).isEmpty();
+            }
+            var fourth = service.create(ids.getFirst());
+            assertThatThrownBy(() -> service.consume(ids.getFirst(), fourth.requestId(),
+                    "fictional-bearer", "fictional-password".toCharArray())).hasMessage("CARD_REVEAL_RATE_LIMITED");
+        });
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_events WHERE actor_id = ? AND action = 'CARD_REVEAL'",
+                Integer.class, holder)).isEqualTo(3);
+        assertThat(output.getAll()).doesNotContain("fictional-password", candidate(30991), candidate(30992), candidate(30993));
+    }
+
+    private ma.cartati.issuer.card.service.CardRevealService revealService(
+            ma.cartati.issuer.integration.UserServiceClient users, AuditEventWriter writer, Clock clock) {
+        return new ma.cartati.issuer.card.service.CardRevealService(openingAccess, issuanceCards, fundingSources,
+                revealRequests, jdbc, users, revealContext.getBeanProvider(
+                        ma.cartati.issuer.card.security.PanCryptography.class), revealContext.getBeanProvider(
+                        ma.cartati.issuer.card.security.CardVerificationService.class), writer, clock, transactionManager);
+    }
+
+    @Test
+    void revealAttemptsSurviveFailedLoginAndAuditRollbackWhileExpiredAndForeignRequestsAreRejected() throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID holder = verifiedOpeningClient(agent);
+        UUID account = classicAccount(holder, "ACTIVE");
+        allowOpening(agent, holder);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i -> candidate(30994).getBytes(StandardCharsets.US_ASCII));
+        var issuance = classicIssuance();
+        var card = new AtomicReference<UUID>();
+        asAuditActor(agent, "AGENT", () -> card.set(issuance.issueClassic(account, "reveal-rollback-fixture").id()));
+
+        var users = org.mockito.Mockito.mock(ma.cartati.issuer.integration.UserServiceClient.class);
+        var service = revealService(users, auditWriter, Clock.systemUTC());
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(holder, "ADMIN")));
+        assertThatThrownBy(() -> service.create(card.get())).isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(UUID.randomUUID(), "CLIENT")));
+        assertThatThrownBy(() -> service.create(card.get())).hasMessage("CARD_NOT_FOUND");
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(holder, "CLIENT")));
+
+        asAuditActor(holder, "CLIENT", () -> {
+            var expired = revealService(users, auditWriter, Clock.offset(Clock.systemUTC(), java.time.Duration.ofMinutes(-3)))
+                    .create(card.get());
+            assertThatThrownBy(() -> service.consume(card.get(), expired.requestId(), "fictional-bearer", new char[]{'x'}))
+                    .hasMessage("CARD_REVEAL_REQUEST_UNUSABLE");
+            org.mockito.Mockito.verifyNoInteractions(users);
+            var ticket = service.create(card.get());
+            org.mockito.Mockito.doThrow(new org.springframework.security.authentication.BadCredentialsException("Refused"))
+                    .doNothing().when(users).confirmClientLogin(org.mockito.ArgumentMatchers.eq(holder),
+                            org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(char[].class));
+            assertThatThrownBy(() -> service.consume(card.get(), ticket.requestId(), "fictional-bearer", new char[]{'x'}))
+                    .isInstanceOf(org.springframework.security.authentication.BadCredentialsException.class);
+            try (var connection = panAdmin(); var statement = connection.createStatement()) {
+                statement.execute("REVOKE INSERT ON audit_events FROM issuer_core_app");
+                try {
+                    assertThatThrownBy(() -> service.consume(card.get(), ticket.requestId(), "fictional-bearer", new char[]{'x'}))
+                            .hasMessage("CARD_REVEAL_UNAVAILABLE");
+                } finally {
+                    statement.execute("GRANT INSERT ON audit_events TO issuer_core_app");
+                }
+            } catch (java.sql.SQLException failure) {
+                throw new AssertionError("Could not change test fixture permissions", failure);
+            }
+            assertThat(jdbc.queryForObject("SELECT consumed_at IS NULL FROM card_reveal_requests WHERE id = ?",
+                    Boolean.class, ticket.requestId())).isTrue();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM card_reveal_attempts WHERE client_id = ?",
+                    Integer.class, holder)).isEqualTo(2);
+            assertThat(service.consume(card.get(), ticket.requestId(), "fictional-bearer", new char[]{'x'}).pan()
+                    .equals(candidate(30994))).isTrue();
+        });
+    }
+
+    @Test
+    void concurrentRevealConsumesOnceAndOppositionDuringLoginPreventsRestitution() throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID holder = verifiedOpeningClient(agent);
+        UUID account = classicAccount(holder, "ACTIVE");
+        allowOpening(agent, holder);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i -> candidate(30995).getBytes(StandardCharsets.US_ASCII));
+        var issuance = classicIssuance();
+        var card = new AtomicReference<UUID>();
+        asAuditActor(agent, "AGENT", () -> card.set(issuance.issueClassic(account, "reveal-concurrency-fixture").id()));
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(holder, "CLIENT")));
+        var users = org.mockito.Mockito.mock(ma.cartati.issuer.integration.UserServiceClient.class);
+        var admitted = new java.util.concurrent.CyclicBarrier(2);
+        org.mockito.Mockito.doAnswer(i -> {
+            admitted.await(10, java.util.concurrent.TimeUnit.SECONDS);
+            return null;
+        }).when(users).confirmClientLogin(org.mockito.ArgumentMatchers.eq(holder), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(char[].class));
+        var service = revealService(users, auditWriter, Clock.systemUTC());
+        var ticket = service.create(card.get());
+        Runnable call = () -> asAuditActor(holder, "CLIENT", () ->
+                service.consume(card.get(), ticket.requestId(), "fictional-bearer", new char[]{'x'}));
+        try (var workers = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(call);
+            var second = workers.submit(call);
+            int conflicts = 0;
+            for (var outcome : List.of(first, second)) {
+                try {
+                    outcome.get(15, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (java.util.concurrent.ExecutionException failure) {
+                    assertThat(failure.getCause()).hasMessage("CARD_REVEAL_REQUEST_UNUSABLE");
+                    conflicts++;
+                }
+            }
+            assertThat(conflicts).isEqualTo(1);
+        }
+        var pending = service.create(card.get());
+        org.mockito.Mockito.doAnswer(i -> {
+            opposition.oppose(card.get(), ma.cartati.issuer.card.enums.CardOppositionReason.LOST,
+                    "reveal-concurrent-opposition");
+            return null;
+        }).when(users).confirmClientLogin(org.mockito.ArgumentMatchers.eq(holder), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.any(char[].class));
+        asAuditActor(holder, "CLIENT", () -> assertThatThrownBy(() ->
+                service.consume(card.get(), pending.requestId(), "fictional-bearer", new char[]{'x'}))
+                .hasMessage("CARD_REVEAL_INELIGIBLE"));
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_events WHERE resource_id = ? AND action = 'CARD_REVEAL'",
+                Integer.class, card.get())).isEqualTo(1);
+    }
 
     @Test
     void selectsFourVersionOnePoliciesAndPreventsApplicationWrites() {
@@ -1106,6 +1279,1237 @@ class IdentityVerificationPostgresTests {
                 key, product + ":" + account, NOW);
     }
 
+    @Autowired
+    private IdempotencyService classicIdempotency;
+
+    @Autowired
+    private ma.cartati.issuer.card.security.CardVerificationService cardVerification;
+
+    @Autowired
+    private ma.cartati.issuer.card.repository.PrepaidBalanceRepository prepaidBalances;
+
+    @Autowired
+    private ma.cartati.issuer.card.repository.CardRepository issuanceCards;
+
+    @Autowired
+    private ma.cartati.issuer.card.service.CardOppositionService opposition;
+
+    @Autowired
+    private ma.cartati.issuer.card.service.CardClosureService cardClosure;
+
+    @MockitoBean
+    private ma.cartati.issuer.card.service.CardPendingOperationCheck cardPending;
+
+    @Test
+    void prepaidClosureConstraintRejectsPartialWritesAtCommitAsApplicationRole() throws Exception {
+        UUID agent = UUID.randomUUID();
+        var card = rechargeCard(agent, IdentificationLevel.ANONYMOUS, 29985);
+        UUID source = issuanceCards.findById(card.id()).orElseThrow().getFundingSourceId();
+        Runnable closeCard = () -> jdbc.update("UPDATE cards SET status = 'CLOSED', version = version + 1 WHERE id = ?",
+                card.id());
+        Runnable closeBalance = () -> jdbc.update("UPDATE funding_sources SET status = 'CLOSED' WHERE id = ?", source);
+        Runnable insertTrace = () -> jdbc.update("""
+                INSERT INTO card_closures (card_id, agent_id, reason, closed_at)
+                VALUES (?, ?, 'BANK_INITIATIVE', CURRENT_TIMESTAMP)
+                """, card.id(), agent);
+        for (List<Runnable> edits : List.of(List.of(closeCard), List.of(closeBalance), List.of(insertTrace),
+                List.of(closeCard, closeBalance), List.of(closeCard, insertTrace), List.of(closeBalance, insertTrace))) {
+            var statementsFinished = new java.util.concurrent.atomic.AtomicBoolean();
+            assertThatThrownBy(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                assertThat(jdbc.queryForObject("SELECT current_user", String.class)).isEqualTo("issuer_core_app");
+                edits.forEach(Runnable::run);
+                statementsFinished.set(true);
+            })).hasRootCauseInstanceOf(org.postgresql.util.PSQLException.class)
+                    .satisfies(failure -> {
+                        var root = (org.postgresql.util.PSQLException) org.springframework.core.NestedExceptionUtils
+                                .getMostSpecificCause(failure);
+                        assertThat(root.getSQLState()).isEqualTo("23514");
+                        assertThat(root.getServerErrorMessage().getConstraint()).isEqualTo("ck_prepaid_closure_consistency");
+                    });
+            assertThat(statementsFinished).isTrue();
+            assertThat(issuanceCards.findById(card.id()).orElseThrow().getStatus().name()).isEqualTo("ACTIVE");
+            assertThat(fundingSources.findById(source).orElseThrow().isActive()).isTrue();
+        }
+        try (var connection = panAdmin();
+             var count = connection.prepareStatement("SELECT count(*) FROM card_closures WHERE card_id = ?")) {
+            count.setObject(1, card.id());
+            try (var rows = count.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isZero();
+            }
+        }
+    }
+
+    @Test
+    void prepaidClosureSerializesWithRechargeAndOpposition() throws Exception {
+        UUID agent = UUID.randomUUID();
+        var card = rechargeCard(agent, IdentificationLevel.ANONYMOUS, 29984);
+        when(cardPending.checkPendingOperations(card.id())).thenReturn(ma.cartati.issuer.account.service.ClosureCheckResult.CLEAR);
+        var start = new CountDownLatch(1);
+        var result = new java.util.concurrent.atomic.AtomicReference<ma.cartati.issuer.card.dto.ClosureReceipt>();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var closing = executor.submit(() -> {
+                assertThat(start.await(10, TimeUnit.SECONDS)).isTrue();
+                asAuditActor(agent, "AGENT", () -> result.set(
+                        cardClosure.close(card.id(), "BANK_INITIATIVE", "prepaid-race-closing-key")));
+                return true;
+            });
+            var charging = executor.submit(() -> {
+                assertThat(start.await(10, TimeUnit.SECONDS)).isTrue();
+                try {
+                    rechargeAs(agent, card.id(), "prepaid-race-recharge", 100, "prepaid-race-charging-key");
+                    return true;
+                } catch (ma.cartati.issuer.card.recharge.RechargeRejection failure) {
+                    assertThat(failure.code().name()).isEqualTo("CARD_NOT_ACTIVE");
+                    return false;
+                }
+            });
+            var opposing = executor.submit(() -> {
+                assertThat(start.await(10, TimeUnit.SECONDS)).isTrue();
+                try {
+                    asAuditActor(agent, "AGENT", () -> opposition.oppose(card.id(),
+                            ma.cartati.issuer.card.enums.CardOppositionReason.LOST, "prepaid-race-opposing-key"));
+                } catch (ma.cartati.issuer.card.service.CardOppositionException failure) {
+                    assertThat(failure.code().name()).isEqualTo("CARD_NOT_ACTIVE");
+                }
+                return true;
+            });
+            start.countDown();
+            closing.get(20, TimeUnit.SECONDS);
+            opposing.get(20, TimeUnit.SECONDS);
+            assertThat(result.get().returnedAmount()).isEqualTo(charging.get(20, TimeUnit.SECONDS) ? 100 : 0);
+        }
+        var source = fundingSources.findById(issuanceCards.findById(card.id()).orElseThrow().getFundingSourceId()).orElseThrow();
+        assertThat(source.getStatus().name()).isEqualTo("CLOSED");
+        assertThat(source.getBookedBalance()).isZero();
+    }
+
+    @Test
+    void prepaidClosureReturnsFullBalanceOnceAndSkipsLedgerAtZero() throws Exception {
+        UUID agent = UUID.randomUUID();
+        var nonzero = rechargeCard(agent, IdentificationLevel.ANONYMOUS, 29981);
+        var zero = rechargeCard(agent, IdentificationLevel.ANONYMOUS, 29982);
+        var credited = rechargeAs(agent, nonzero.id(), "before-prepaid-closure", 12345, "prepaid-before-close-key");
+        when(cardPending.checkPendingOperations(any())).thenReturn(ma.cartati.issuer.account.service.ClosureCheckResult.CLEAR);
+        asAuditActor(agent, "AGENT", () -> opposition.oppose(nonzero.id(),
+                ma.cartati.issuer.card.enums.CardOppositionReason.LOST, "prepaid-before-closure-block"));
+        asAuditActor(agent, "AGENT", () -> {
+            var result = cardClosure.close(nonzero.id(), "CUSTOMER_REQUEST", "prepaid-close-positive-key");
+            assertThat(result.returnedAmount()).isEqualTo(12345);
+            assertThat(result.operationId()).isEqualTo(nonzero.id().toString());
+            assertThat(result.card().status().name()).isEqualTo("CLOSED");
+            assertThat(cardClosure.close(nonzero.id(), "CUSTOMER_REQUEST", "prepaid-close-positive-key")).isEqualTo(result);
+            var empty = cardClosure.close(zero.id(), "BANK_INITIATIVE", "prepaid-close-empty-key");
+            assertThat(empty.returnedAmount()).isZero();
+            assertThat(empty.operationId()).isNull();
+        });
+        var funds = fundingSources.findById(credited.fundingSourceId()).orElseThrow();
+        assertThat(funds.getBookedBalance()).isZero();
+        assertThat(funds.getStatus().name()).isEqualTo("CLOSED");
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM ledger_entries WHERE funding_source_id = ? AND entry_type = 'CLOSURE'
+                    AND direction = 'DEBIT' AND amount = 123.45 AND transaction_id IS NULL AND original_entry_id IS NULL
+                """, Integer.class, credited.fundingSourceId())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM ledger_entries e JOIN cards c ON c.prepaid_balance_id = e.funding_source_id WHERE c.id = ?
+                """, Integer.class, zero.id())).isZero();
+    }
+
+    @Test
+    void prepaidClosureRefusesReservationsAndBlockedSourceAndRollsBackOnLedgerFailure() throws Exception {
+        UUID agent = UUID.randomUUID();
+        var card = rechargeCard(agent, IdentificationLevel.ANONYMOUS, 29983);
+        var credit = rechargeAs(agent, card.id(), "prepaid-close-init", 1000, "prepaid-close-fund-key");
+        UUID sourceId = credit.fundingSourceId();
+        when(cardPending.checkPendingOperations(card.id())).thenReturn(ma.cartati.issuer.account.service.ClosureCheckResult.CLEAR);
+        var tx = new TransactionTemplate(transactionManager);
+        tx.executeWithoutResult(status -> fundingSources.findByIdForUpdate(sourceId).orElseThrow().reserve(BigDecimal.ONE));
+        assertCardClosureFailure(() -> cardClosure.close(card.id(), "BANK_INITIATIVE", "prepaid-reserved-close"),
+                "PREPAID_BALANCE_HAS_RESERVATIONS");
+        tx.executeWithoutResult(status -> fundingSources.findByIdForUpdate(sourceId).orElseThrow().release(BigDecimal.ONE));
+        try (var connection = panAdmin(); var statement = connection.createStatement()) {
+            for (String table : List.of("ledger_entries", "audit_events", "idempotency_records")) {
+                statement.execute("REVOKE INSERT ON " + table + " FROM issuer_core_app");
+                try {
+                    asAuditActor(agent, "AGENT", () -> assertCardClosureFailure(() ->
+                            cardClosure.close(card.id(), "BANK_INITIATIVE", "prepaid-close-rollback-key"), "CARD_CLOSURE_UNAVAILABLE"));
+                } finally {
+                    statement.execute("GRANT INSERT ON " + table + " TO issuer_core_app");
+                }
+                assertThat(fundingSources.findById(sourceId).orElseThrow().getBookedBalance()).isEqualByComparingTo("10");
+                assertThat(issuanceCards.findById(card.id()).orElseThrow().getStatus().name()).isEqualTo("ACTIVE");
+            }
+        }
+        tx.executeWithoutResult(status -> fundingSources.findByIdForUpdate(sourceId).orElseThrow().block());
+        assertCardClosureFailure(() -> cardClosure.close(card.id(), "BANK_INITIATIVE", "prepaid-blocked-close"),
+                "PREPAID_BALANCE_NOT_ACTIVE");
+        assertThat(fundingSources.findById(sourceId).orElseThrow().getStatus().name()).isEqualTo("BLOCKED");
+    }
+
+    @Test
+    void cardClosureChecksCardIdAndReplaysWithoutChangingFundingOrOpposition() throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID account = classicAccount(UUID.randomUUID(), "ACTIVE");
+        var counter = new AtomicInteger(29971);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i ->
+                candidate(counter.getAndIncrement()).getBytes(StandardCharsets.US_ASCII));
+        var classic = oppositionCard(account, CardType.CLASSIC);
+        var virtual = oppositionCard(account, CardType.VIRTUAL);
+        var expired = oppositionCard(account, CardType.CLASSIC);
+        var other = oppositionCard(account, CardType.CLASSIC);
+        var prepaid = oppositionCard(account, CardType.PREPAID);
+        try (var connection = panAdmin();
+             var update = connection.prepareStatement("UPDATE cards SET status = 'EXPIRED' WHERE id = ?")) {
+            update.setObject(1, expired.getId());
+            update.executeUpdate();
+        }
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(agent, "AGENT")));
+        var reason = ma.cartati.issuer.card.enums.CardOppositionReason.LOST;
+        asAuditActor(agent, "AGENT", () -> opposition.oppose(classic.getId(), reason, "opposition-before-close"));
+        new TransactionTemplate(transactionManager).executeWithoutResult(tx -> {
+            var source = fundingSources.findByIdForUpdate(account).orElseThrow();
+            source.credit(new BigDecimal("50"));
+            source.reserve(new BigDecimal("12"));
+        });
+        asAuditActor(agent, "AGENT", () -> {
+            assertCardClosureFailure(() -> cardClosure.close(classic.getId(), "CUSTOMER_REQUEST", "close-card-no-check"),
+                    "CARD_CLOSURE_UNAVAILABLE");
+            when(cardPending.checkPendingOperations(classic.getId())).thenReturn(ma.cartati.issuer.account.service.ClosureCheckResult.BLOCKED);
+            assertCardClosureFailure(() -> cardClosure.close(classic.getId(), "CUSTOMER_REQUEST", "close-card-pending-key"),
+                    "CARD_HAS_PENDING_OPERATIONS");
+            assertThat(issuanceCards.findById(classic.getId()).orElseThrow().getStatus().name()).isEqualTo("BLOCKED");
+            for (var card : List.of(classic, virtual, expired)) {
+                when(cardPending.checkPendingOperations(card.getId())).thenReturn(ma.cartati.issuer.account.service.ClosureCheckResult.CLEAR);
+                var receipt = cardClosure.close(card.getId(), "CUSTOMER_REQUEST", "close-card-success-key");
+                assertThat(receipt.returnedAmount()).isZero();
+                assertThat(receipt.card().status().name()).isEqualTo("CLOSED");
+                assertThat(cardClosure.close(card.getId(), "CUSTOMER_REQUEST", "close-card-success-key")).isEqualTo(receipt);
+                assertThatThrownBy(() -> cardClosure.close(card.getId(), "BANK_INITIATIVE", "close-card-success-key"))
+                        .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+                assertCardClosureFailure(() -> cardClosure.close(card.getId(), "CUSTOMER_REQUEST", "close-card-second-key"),
+                        "CARD_ALREADY_CLOSED");
+            }
+            assertCardClosureFailure(() -> cardClosure.close(prepaid.getId(), "CUSTOMER_REQUEST", "close-prepaid-key"),
+                    "CARD_CLOSURE_UNAVAILABLE");
+        });
+        var funds = fundingSources.findById(account).orElseThrow();
+        assertThat(funds.getBookedBalance()).isEqualByComparingTo("50");
+        assertThat(funds.getReservedAmount()).isEqualByComparingTo("12");
+        assertThat(funds.isActive()).isTrue();
+        assertThat(issuanceCards.findById(other.getId()).orElseThrow().getStatus().name()).isEqualTo("ACTIVE");
+        assertThat(openingSuccessCount(agent)).isEqualTo(4);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ledger_entries WHERE funding_source_id = ?", Integer.class, account))
+                .isZero();
+        try (var connection = panAdmin();
+             var reactivate = connection.prepareStatement("UPDATE cards SET status = 'ACTIVE' WHERE id = ?")) {
+            reactivate.setObject(1, classic.getId());
+            assertThatThrownBy(reactivate::executeUpdate).isInstanceOf(SQLException.class);
+        }
+    }
+
+    @Test
+    void concurrentCardClosuresAndRollbackUseTheSameRootLock() throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID account = classicAccount(UUID.randomUUID(), "ACTIVE");
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i -> candidate(29979).getBytes(StandardCharsets.US_ASCII));
+        var card = oppositionCard(account, CardType.CLASSIC);
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(agent, "AGENT")));
+        when(cardPending.checkPendingOperations(card.getId())).thenReturn(ma.cartati.issuer.account.service.ClosureCheckResult.CLEAR);
+        try (var connection = panAdmin(); var statement = connection.createStatement()) {
+            for (String table : List.of("audit_events", "idempotency_records")) {
+                statement.execute("REVOKE INSERT ON " + table + " FROM issuer_core_app");
+                try {
+                    asAuditActor(agent, "AGENT", () -> assertCardClosureFailure(
+                            () -> cardClosure.close(card.getId(), "BANK_INITIATIVE", "closure-rollback-key"), "CARD_CLOSURE_UNAVAILABLE"));
+                } finally {
+                    statement.execute("GRANT INSERT ON " + table + " TO issuer_core_app");
+                }
+                assertThat(issuanceCards.findById(card.getId()).orElseThrow().getStatus().name()).isEqualTo("ACTIVE");
+            }
+        }
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            Runnable close = () -> asAuditActor(agent, "AGENT", () ->
+                    cardClosure.close(card.getId(), "BANK_INITIATIVE", "closure-concurrent-key"));
+            var one = executor.submit(close);
+            var two = executor.submit(close);
+            one.get(20, TimeUnit.SECONDS);
+            two.get(20, TimeUnit.SECONDS);
+        }
+        assertThat(openingSuccessCount(agent)).isEqualTo(1);
+        assertThatThrownBy(() -> jdbc.update("DELETE FROM card_closures WHERE card_id = ?", card.getId()))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+    }
+
+    private static void assertCardClosureFailure(Runnable action, String code) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(ma.cartati.issuer.card.service.CardClosureException.class,
+                failure -> assertThat(failure.code().name()).isEqualTo(code));
+    }
+
+    @Test
+    void opposesAllProductsAndKeepsFundsAndHistoricalResponse() throws Exception {
+        provisionPanPolicy();
+        UUID holder = UUID.randomUUID();
+        UUID account = classicAccount(holder, "ACTIVE");
+        var counter = new AtomicInteger(29901);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i ->
+                candidate(counter.getAndIncrement()).getBytes(StandardCharsets.US_ASCII));
+        var classic = oppositionCard(account, CardType.CLASSIC);
+        var prepaid = oppositionCard(account, CardType.PREPAID);
+        var virtual = oppositionCard(account, CardType.VIRTUAL);
+        var other = oppositionCard(account, CardType.CLASSIC);
+        new TransactionTemplate(transactionManager).executeWithoutResult(tx -> {
+            var source = fundingSources.findByIdForUpdate(prepaid.getFundingSourceId()).orElseThrow();
+            source.credit(new BigDecimal("50"));
+            source.reserve(new BigDecimal("12"));
+        });
+        var reason = ma.cartati.issuer.card.enums.CardOppositionReason.STOLEN;
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(holder, "CLIENT")));
+        asAuditActor(holder, "CLIENT", () -> {
+            for (Card card : List.of(classic, prepaid, virtual)) {
+                var first = opposition.oppose(card.getId(), reason, "opposition-owner-key");
+                assertThat(first.status().name()).isEqualTo("BLOCKED");
+                assertThat(first.maskedPan()).isEqualTo(card.getMaskedPan());
+                assertThat(opposition.oppose(card.getId(), reason, "opposition-owner-key")).isEqualTo(first);
+                assertOppositionFailure(() -> opposition.oppose(card.getId(), reason, "opposition-new-key"), "CARD_ALREADY_BLOCKED");
+                assertThatThrownBy(() -> opposition.oppose(card.getId(), ma.cartati.issuer.card.enums.CardOppositionReason.LOST,
+                        "opposition-owner-key")).isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+            }
+        });
+        assertThat(issuanceCards.findById(other.getId()).orElseThrow().getStatus().name()).isEqualTo("ACTIVE");
+        var source = fundingSources.findById(prepaid.getFundingSourceId()).orElseThrow();
+        assertThat(source.getBookedBalance()).isEqualByComparingTo("50");
+        assertThat(source.getReservedAmount()).isEqualByComparingTo("12");
+        assertThat(source.isActive()).isTrue();
+        assertThat(openingSuccessCount(holder)).isEqualTo(3);
+        try (var connection = panAdmin();
+             var count = connection.prepareStatement("SELECT count(*) FROM card_oppositions WHERE actor_id = ? AND reason = 'STOLEN'")) {
+            count.setObject(1, holder);
+            try (var rows = count.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isEqualTo(3);
+            }
+        }
+        assertThatThrownBy(() -> jdbc.update("UPDATE cards SET status = 'ACTIVE', version = version + 1 WHERE id = ?",
+                classic.getId())).isInstanceOf(org.springframework.dao.DataAccessException.class);
+        assertThatThrownBy(() -> jdbc.update("DELETE FROM card_oppositions WHERE card_id = ?", classic.getId()))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+        UUID agent = UUID.randomUUID();
+        assertRechargeRefusal(() -> rechargeAs(agent, prepaid.getId(), "opposed-recharge", 100,
+                "opposed-recharge-key"), "CARD_NOT_ACTIVE");
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(agent, "AGENT")));
+        asAuditActor(agent, "AGENT", () -> opposition.oppose(other.getId(), reason, "opposition-agent-key"));
+        assertThat(issuanceCards.hasUsableOrReactivableCards(account,
+                java.time.LocalDate.now(ZoneOffset.UTC), Instant.now())).isFalse();
+    }
+
+    @Test
+    void oppositionRejectsIneligibleCardsAndRollsBackWithoutAuditOrIdempotency() throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID holder = UUID.randomUUID();
+        UUID account = classicAccount(holder, "ACTIVE");
+        var counter = new AtomicInteger(29911);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i ->
+                candidate(counter.getAndIncrement()).getBytes(StandardCharsets.US_ASCII));
+        var active = oppositionCard(account, CardType.CLASSIC);
+        var expired = panAttribution.execute(attempt ->
+                attempt.assign(last4 -> panFixtureCard(account, last4, CardType.VIRTUAL)));
+        var used = oppositionCard(account, CardType.VIRTUAL);
+        var closed = oppositionCard(account, CardType.CLASSIC);
+        var reason = ma.cartati.issuer.card.enums.CardOppositionReason.CUSTOMER_REQUEST;
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(UUID.randomUUID(), "CLIENT")));
+        assertOppositionFailure(() -> opposition.oppose(active.getId(), reason, "opposition-foreign-key"), "CARD_NOT_FOUND");
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(agent, "AGENT")));
+        assertOppositionFailure(() -> opposition.oppose(UUID.randomUUID(), reason, "opposition-missing-key"), "CARD_NOT_FOUND");
+        try (var connection = panAdmin();
+             var update = connection.prepareStatement("UPDATE cards SET status = ? WHERE id = ?");
+             var permissions = connection.createStatement()) {
+            update.setString(1, "USED");
+            update.setObject(2, used.getId());
+            update.executeUpdate();
+            update.setString(1, "CLOSED");
+            update.setObject(2, closed.getId());
+            update.executeUpdate();
+            assertOppositionFailure(() -> opposition.oppose(expired.getId(), reason, "opposition-expired-key"), "CARD_EXPIRED");
+            for (var card : List.of(used, closed)) {
+                assertOppositionFailure(() -> opposition.oppose(card.getId(), reason, "opposition-inactive-key"), "CARD_NOT_ACTIVE");
+            }
+            for (String table : List.of("audit_events", "idempotency_records")) {
+                permissions.execute("REVOKE INSERT ON " + table + " FROM issuer_core_app");
+                try {
+                    asAuditActor(agent, "AGENT", () -> assertOppositionFailure(
+                            () -> opposition.oppose(active.getId(), reason, "opposition-rollback-key"), "CARD_OPPOSITION_UNAVAILABLE"));
+                } finally {
+                    permissions.execute("GRANT INSERT ON " + table + " TO issuer_core_app");
+                }
+                assertThat(issuanceCards.findById(active.getId()).orElseThrow().getStatus().name()).isEqualTo("ACTIVE");
+            }
+        }
+        assertThat(openingSuccessCount(agent)).isZero();
+    }
+
+    private Card oppositionCard(UUID account, CardType type) {
+        return panAttribution.execute(attempt -> attempt.assign(last4 -> {
+            if (type != CardType.VIRTUAL) {
+                return panFixtureCard(account, last4, type);
+            }
+            var source = accounts.findById(account).orElseThrow();
+            var policy = cardPolicies.findByTypeAndIdentificationLevelAndRevision(type, null, 1).orElseThrow();
+            Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+            var expiry = now.plusSeconds(3600);
+            return new VirtualCard(source, source.getHolderId(), last4, now,
+                    java.time.LocalDate.ofInstant(expiry, ZoneOffset.UTC), policy, expiry, BigDecimal.ONE, true, null);
+        }));
+    }
+
+    @Test
+    void concurrentOppositionsAndRechargeSerializeOnPrepaidFundingSource() throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID account = classicAccount(UUID.randomUUID(), "ACTIVE");
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i -> candidate(29921).getBytes(StandardCharsets.US_ASCII));
+        var card = oppositionCard(account, CardType.PREPAID);
+        var reason = ma.cartati.issuer.card.enums.CardOppositionReason.SUSPECTED_FRAUD;
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(agent, "AGENT")));
+        var start = new CountDownLatch(1);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var jobs = new java.util.ArrayList<java.util.concurrent.Future<String>>();
+            for (String key : List.of("opposition-concurrent-one", "opposition-concurrent-two")) {
+                jobs.add(executor.submit(() -> {
+                    assertThat(start.await(10, TimeUnit.SECONDS)).isTrue();
+                    try {
+                        asAuditActor(agent, "AGENT", () -> opposition.oppose(card.getId(), reason, key));
+                        return "BLOCKED";
+                    } catch (ma.cartati.issuer.card.service.CardOppositionException failure) {
+                        return failure.code().name();
+                    }
+                }));
+            }
+            var recharge = executor.submit(() -> {
+                assertThat(start.await(10, TimeUnit.SECONDS)).isTrue();
+                try {
+                    rechargeAs(agent, card.getId(), "race-opposition-recharge", 100, "race-opposition-recharge-key");
+                    return true;
+                } catch (ma.cartati.issuer.card.recharge.RechargeRejection failure) {
+                    assertThat(failure.code().name()).isEqualTo("CARD_NOT_ACTIVE");
+                    return false;
+                }
+            });
+            start.countDown();
+            assertThat(List.of(jobs.get(0).get(20, TimeUnit.SECONDS), jobs.get(1).get(20, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder("BLOCKED", "CARD_ALREADY_BLOCKED");
+            boolean credited = recharge.get(20, TimeUnit.SECONDS);
+            assertThat(fundingSources.findById(card.getFundingSourceId()).orElseThrow().getBookedBalance())
+                    .isEqualByComparingTo(credited ? "1" : "0");
+            assertRechargeEffects(card.getId(), card.getFundingSourceId(), credited ? 1 : 0);
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_events WHERE action = 'CARD_OPPOSITION' AND resource_id = ?",
+                Integer.class, card.getId())).isEqualTo(1);
+    }
+
+    private static void assertOppositionFailure(Runnable action, String code) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(ma.cartati.issuer.card.service.CardOppositionException.class,
+                failure -> assertThat(failure.code().name()).isEqualTo(code));
+    }
+
+    @Autowired
+    private ma.cartati.issuer.card.service.CardConsultation cardConsultation;
+
+    @Test
+    void cardConsultationListsAllProductsAndStatesAndKeepsPrepaidFundsExact() throws Exception {
+        provisionPanPolicy();
+        UUID holder = UUID.randomUUID();
+        UUID account = classicAccount(holder, "ACTIVE");
+        var counter = new AtomicInteger(29801);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i ->
+                candidate(counter.getAndIncrement()).getBytes(StandardCharsets.US_ASCII));
+        var classic = panAttribution.execute(attempt ->
+                attempt.assign(last4 -> panFixtureCard(account, last4, CardType.CLASSIC)));
+        var virtual = panAttribution.execute(attempt ->
+                attempt.assign(last4 -> panFixtureCard(account, last4, CardType.VIRTUAL)));
+        var prepaid = panAttribution.execute(attempt ->
+                attempt.assign(last4 -> panFixtureCard(account, last4, CardType.PREPAID)));
+        try (var connection = panAdmin(); var statement = connection.prepareStatement("UPDATE cards SET status = ? WHERE id = ?")) {
+            statement.setString(1, "BLOCKED");
+            statement.setObject(2, classic.getId());
+            statement.executeUpdate();
+        }
+        new TransactionTemplate(transactionManager).executeWithoutResult(tx -> {
+            var source = fundingSources.findByIdForUpdate(prepaid.getFundingSourceId()).orElseThrow();
+            source.credit(new BigDecimal("12.34"));
+            source.reserve(new BigDecimal("2.34"));
+        });
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(holder, "CLIENT")));
+        var mine = cardConsultation.myCards();
+        assertThat(mine).extracting(ma.cartati.issuer.card.dto.IssuedCard::id)
+                .containsExactlyInAnyOrder(classic.getId(), virtual.getId(), prepaid.getId());
+        assertThat(cardConsultation.myCards()).isEqualTo(mine);
+        assertThat(cardConsultation.card(classic.getId()).status().name()).isEqualTo("BLOCKED");
+        try (var connection = panAdmin(); var statement = connection.prepareStatement("UPDATE cards SET status = 'CLOSED' WHERE id = ?")) {
+            statement.setObject(1, classic.getId());
+            statement.executeUpdate();
+        }
+        assertThat(cardConsultation.card(classic.getId()).status().name()).isEqualTo("CLOSED");
+        var expiredByTime = cardConsultation.card(virtual.getId());
+        assertThat(expiredByTime.expiresAt()).isEqualTo(NOW.plusSeconds(60));
+        assertThat(expiredByTime.status().name()).isEqualTo("ACTIVE");
+        try (var connection = panAdmin(); var statement = connection.prepareStatement("UPDATE cards SET status = 'EXPIRED' WHERE id = ?")) {
+            statement.setObject(1, virtual.getId());
+            statement.executeUpdate();
+        }
+        assertThat(cardConsultation.card(virtual.getId()).status().name()).isEqualTo("EXPIRED");
+        var funds = cardConsultation.prepaidBalance(prepaid.getId());
+        assertThat(funds.balance()).isEqualTo(1234);
+        assertThat(funds.reservedAmount()).isEqualTo(234);
+        assertThat(funds.availableBalance()).isEqualTo(1000);
+        assertThat(funds.currency()).isEqualTo("MAD");
+        assertThat(openingSuccessCount(holder)).isZero();
+        asAuditActor(holder, "CLIENT", () -> {
+            assertCardReadFailure(() -> cardConsultation.prepaidBalance(classic.getId()), "CARD_NOT_FOUND");
+            assertCardReadFailure(() -> cardConsultation.prepaidBalance(virtual.getId()), "CARD_NOT_FOUND");
+        });
+        UUID other = UUID.randomUUID();
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(other, "CLIENT")));
+        asAuditActor(other, "CLIENT", () -> {
+            assertCardReadFailure(() -> cardConsultation.card(prepaid.getId()), "CARD_NOT_FOUND");
+            assertCardReadFailure(() -> cardConsultation.card(UUID.randomUUID()), "CARD_NOT_FOUND");
+        });
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM audit_events WHERE actor_id = ? AND action = 'CARD_VIEW' AND outcome = 'REJECTED'
+                """, Integer.class, other)).isEqualTo(2);
+    }
+
+    @Test
+    void agentCardConsultationAuditsEmptyResultsAndFailsClosedOnAuditWriteFailure() throws Exception {
+        UUID agent = UUID.randomUUID();
+        UUID empty = UUID.randomUUID();
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(agent, "AGENT")));
+        when(openingAccess.findTarget(empty)).thenReturn(Optional.of(new AccountOpeningAccess.Target("CLIENT", "BLOCKED")));
+        asAuditActor(agent, "AGENT", () -> {
+            assertThat(cardConsultation.clientCards(empty)).isEmpty();
+            assertThatThrownBy(() -> cardConsultation.clientCards(UUID.randomUUID()))
+                    .isInstanceOf(java.util.NoSuchElementException.class);
+        });
+        assertThat(openingSuccessCount(agent)).isEqualTo(1);
+        try (var connection = panAdmin(); var statement = connection.createStatement()) {
+            statement.execute("REVOKE INSERT ON audit_events FROM issuer_core_app");
+            try {
+                asAuditActor(agent, "AGENT", () ->
+                        assertCardReadFailure(() -> cardConsultation.clientCards(empty), "CARD_READ_UNAVAILABLE"));
+            } finally {
+                statement.execute("GRANT INSERT ON audit_events TO issuer_core_app");
+            }
+        }
+        assertThat(openingSuccessCount(agent)).isEqualTo(1);
+    }
+
+    private static void assertCardReadFailure(Runnable action, String code) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(ma.cartati.issuer.card.service.CardReadException.class,
+                failure -> assertThat(failure.code().name()).isEqualTo(code));
+    }
+
+    @Test
+    void virtualIssuanceIsHistoricalMaskedAndLeavesFundsUntouched(CapturedOutput output) throws Exception {
+        provisionPanPolicy();
+        UUID client = verifiedOpeningClient(UUID.randomUUID());
+        UUID account = fundedVirtualAccount(client);
+        var expiry = NOW.plusSeconds(86400);
+        var service = classicIssuance();
+        when(panGenerator.generateCandidateBytes())
+                .thenAnswer(i -> candidate(29601).getBytes(StandardCharsets.US_ASCII))
+                .thenAnswer(i -> candidate(29602).getBytes(StandardCharsets.US_ASCII));
+        long nonces = panNoncePosition();
+        asAuditActor(client, "CLIENT", () -> {
+            var first = service.issueVirtual(account, 500000, true, expiry, "merchant-fixture", "virtual-single-use-key");
+            assertThat(first.expiresAt()).isEqualTo(expiry);
+            assertThat(first.expirationDate()).isEqualTo(java.time.LocalDate.ofInstant(expiry, ZoneOffset.UTC));
+            assertThat(first.allowedMerchantId()).isEqualTo("merchant-fixture");
+            assertThat(first.singleUse()).isTrue();
+            assertThat(first.maxAmount()).isEqualTo(500000);
+            assertThat(first.holderId()).isEqualTo(client);
+            assertThat(service.issueVirtual(account, 500000, true, expiry, "merchant-fixture", "virtual-single-use-key"))
+                    .isEqualTo(first);
+            assertThatThrownBy(() -> service.issueVirtual(account, 500000, false, expiry, null, "virtual-single-use-key"))
+                    .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+            assertThat(jdbc.queryForObject("SELECT key_id FROM card_cvv_versions WHERE card_id = ?", UUID.class, first.id()))
+                    .isEqualTo(CVV_VERSION);
+            var second = service.issueVirtual(account, 100, false, expiry, null, "virtual-multi-use-key");
+            assertThat(second.singleUse()).isFalse();
+            assertThat(second.allowedMerchantId()).isNull();
+        });
+        var balance = fundingSources.findById(account).orElseThrow();
+        assertThat(balance.getBookedBalance()).isEqualByComparingTo("6000");
+        assertThat(balance.getReservedAmount()).isEqualByComparingTo("1000");
+        assertThat(panNoncePosition()).isEqualTo(nonces + 2);
+        assertThat(openingSuccessCount(client)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ledger_entries WHERE funding_source_id = ?",
+                Integer.class, account)).isZero();
+        assertThat(jdbc.queryForList("SELECT response_snapshot FROM idempotency_records WHERE actor_id = ?",
+                String.class, client.toString())).hasSize(2).allSatisfy(snapshot ->
+                        assertThat(snapshot).contains("maskedPan", "expiresAt")
+                                .doesNotContain("cvv", candidate(29601), candidate(29602)));
+        assertThat(output.getAll()).doesNotContain(candidate(29601), candidate(29602));
+        assertThat(issuanceCards.hasUsableOrReactivableCards(account, java.time.LocalDate.ofInstant(NOW, ZoneOffset.UTC), NOW))
+                .isTrue();
+        assertThat(issuanceCards.hasUsableOrReactivableCards(account,
+                java.time.LocalDate.ofInstant(expiry, ZoneOffset.UTC), expiry)).isFalse();
+    }
+
+    @Test
+    void virtualEligibilityAndBoundsAreCheckedBeforePan() throws Exception {
+        provisionPanPolicy();
+        UUID client = verifiedOpeningClient(UUID.randomUUID());
+        UUID account = fundedVirtualAccount(client);
+        var service = classicIssuance();
+        var expiry = NOW.plusSeconds(60);
+        String key = "virtual-refusal-key";
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(client, "CLIENT", "BLOCKED")));
+        assertClassicRefusal(() -> service.issueVirtual(account, 100, false, expiry, null, key), "CLIENT_NOT_ACTIVE");
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(client, "CLIENT", "ACTIVE")));
+        assertClassicRefusal(() -> service.issueVirtual(account, 500001, false, expiry, null, key), "INVALID_VIRTUAL_REQUEST");
+        assertClassicRefusal(() -> service.issueVirtual(account, 100, false, NOW, null, key), "INVALID_VIRTUAL_REQUEST");
+        assertClassicRefusal(() -> service.issueVirtual(account, 100, false, NOW.plusSeconds(86401), null, key), "INVALID_VIRTUAL_REQUEST");
+        assertClassicRefusal(() -> service.issueVirtual(classicAccount(UUID.randomUUID(), "ACTIVE"), 100, false, expiry, null, key),
+                "ACCOUNT_NOT_FOUND");
+        assertClassicRefusal(() -> service.issueVirtual(classicAccount(client, "BLOCKED"), 100, false, expiry, null, key),
+                "ACCOUNT_NOT_ACTIVE");
+        assertClassicRefusal(() -> service.issueVirtual(classicAccount(client, "CLOSED"), 100, false, expiry, null, key),
+                "ACCOUNT_NOT_ACTIVE");
+        new TransactionTemplate(transactionManager).executeWithoutResult(tx ->
+                fundingSources.findByIdForUpdate(account).orElseThrow().reserve(BigDecimal.ONE));
+        assertClassicRefusal(() -> service.issueVirtual(account, 500000, false, expiry, null, key),
+                "VIRTUAL_BUDGET_EXCEEDS_AVAILABLE_BALANCE");
+        UUID unverified = UUID.randomUUID();
+        UUID unverifiedAccount = fundedVirtualAccount(unverified);
+        assertClassicRefusal(() -> service.issueVirtual(unverifiedAccount, 100, false, expiry, null, key),
+                "IDENTITY_NOT_VERIFIED");
+        org.mockito.Mockito.verifyNoInteractions(panGenerator);
+    }
+
+    @Test
+    void virtualIssuanceWaitsForAccountBlockAndLeavesNoPartialWrites() throws Exception {
+        provisionPanPolicy();
+        UUID client = verifiedOpeningClient(UUID.randomUUID());
+        UUID account = fundedVirtualAccount(client);
+        var locked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var service = classicIssuance();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var blocker = executor.submit(() -> new TransactionTemplate(transactionManager).executeWithoutResult(tx -> {
+                fundingSources.findByIdForUpdate(account).orElseThrow().block();
+                locked.countDown();
+                try {
+                    assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(failure);
+                }
+            }));
+            assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
+            var issuer = executor.submit(() -> assertClassicRefusal(
+                    () -> service.issueVirtual(account, 100, false, NOW.plusSeconds(60), null, "virtual-racing-block"),
+                    "ACCOUNT_NOT_ACTIVE"));
+            try {
+                assertThatThrownBy(() -> issuer.get(200, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(java.util.concurrent.TimeoutException.class);
+            } finally {
+                release.countDown();
+            }
+            blocker.get(10, TimeUnit.SECONDS);
+            issuer.get(10, TimeUnit.SECONDS);
+        }
+        org.mockito.Mockito.verifyNoInteractions(panGenerator);
+        assertThat(openingSuccessCount(client)).isZero();
+    }
+
+    @Test
+    void virtualIssuanceRollsBackOnMissingCvvPolicy() throws Exception {
+        provisionPanPolicy();
+        UUID client = verifiedOpeningClient(UUID.randomUUID());
+        UUID account = fundedVirtualAccount(client);
+        var service = classicIssuance();
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i -> candidate(29603).getBytes(StandardCharsets.US_ASCII));
+        long nonces = panNoncePosition();
+        try (var connection = panAdmin(); var statement = connection.createStatement()) {
+            statement.execute("DELETE FROM card_cvv_policy");
+            try {
+                asAuditActor(client, "CLIENT", () -> assertClassicRefusal(() -> service.issueVirtual(account, 100, false,
+                        NOW.plusSeconds(60), null, "virtual-rollback-key"), "CARD_ISSUANCE_UNAVAILABLE"));
+            } finally {
+                provisionPanPolicy();
+            }
+        }
+        assertThat(panNoncePosition()).isEqualTo(nonces + 1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM cards WHERE account_id = ?", Integer.class, account)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE actor_id = ?",
+                Integer.class, client.toString())).isZero();
+        assertThat(openingSuccessCount(client)).isZero();
+    }
+
+    private UUID fundedVirtualAccount(UUID client) {
+        UUID account = classicAccount(client, "ACTIVE");
+        new TransactionTemplate(transactionManager).executeWithoutResult(tx -> {
+            var source = fundingSources.findByIdForUpdate(account).orElseThrow();
+            source.credit(new BigDecimal("6000.00"));
+            source.reserve(new BigDecimal("1000.00"));
+        });
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(client, "CLIENT", "ACTIVE")));
+        return account;
+    }
+
+    @Autowired
+    private ma.cartati.issuer.card.recharge.RechargeService recharges;
+
+    @Test
+    void prepaidRechargeUsesBookedBalanceAndReplaysAcrossKeys() throws Exception {
+        UUID agent = UUID.randomUUID();
+        var card = rechargeCard(agent, IdentificationLevel.ANONYMOUS, 29501);
+        var verified = rechargeCard(agent, IdentificationLevel.VERIFIED, 29502);
+        var first = rechargeAs(agent, card.id(), "first-recharge", 60000, "first-recharge-key");
+        new TransactionTemplate(transactionManager).executeWithoutResult(tx ->
+                fundingSources.findByIdForUpdate(first.fundingSourceId()).orElseThrow().reserve(new BigDecimal("500.00")));
+        var second = rechargeAs(agent, card.id(), "second-recharge", 40000, "second-recharge-key");
+        assertThat(rechargeAs(agent, card.id(), "second-recharge", 40000, "second-recharge-key")).isEqualTo(second);
+        assertThat(rechargeAs(agent, card.id(), "second-recharge", 40000, "historical-new-key")).isEqualTo(second);
+        assertThatThrownBy(() -> rechargeAs(agent, card.id(), "second-recharge", 39999, "different-recharge-key"))
+                .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+        assertThatThrownBy(() -> rechargeAs(agent, card.id(), "different-recharge", 40000, "second-recharge-key"))
+                .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+        assertThatThrownBy(() -> rechargeAs(UUID.randomUUID(), card.id(), "second-recharge", 40000, "other-agent-recharge"))
+                .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+        assertRechargeRefusal(() -> rechargeAs(agent, card.id(), "third-recharge", 1, "third-recharge-key"),
+                "PREPAID_PROVISION_LIMIT_EXCEEDED");
+        var balance = fundingSources.findById(first.fundingSourceId()).orElseThrow();
+        assertThat(balance.getBookedBalance()).isEqualByComparingTo("1000");
+        assertThat(balance.getReservedAmount()).isEqualByComparingTo("500");
+        assertRechargeEffects(card.id(), first.fundingSourceId(), 2);
+        var high = rechargeAs(agent, verified.id(), "verified-recharge", 2000000, "verified-recharge-key");
+        assertThat(fundingSources.findById(high.fundingSourceId()).orElseThrow().getBookedBalance())
+                .isEqualByComparingTo("20000");
+        assertRechargeEffects(verified.id(), high.fundingSourceId(), 1);
+    }
+
+    @Test
+    void concurrentRechargesCannotExceedPrepaidLimit() throws Exception {
+        UUID agent = UUID.randomUUID();
+        var card = rechargeCard(agent, IdentificationLevel.ANONYMOUS, 29503);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var jobs = new java.util.ArrayList<java.util.concurrent.Future<String>>();
+            for (String suffix : List.of("one", "two")) {
+                jobs.add(executor.submit(() -> {
+                    try {
+                        rechargeAs(agent, card.id(), "operation-" + suffix, 70000, "prepaid-concurrent-" + suffix);
+                        return "CREATED";
+                    } catch (ma.cartati.issuer.card.recharge.RechargeRejection failure) {
+                        return failure.code().name();
+                    }
+                }));
+            }
+            assertThat(List.of(jobs.get(0).get(20, TimeUnit.SECONDS), jobs.get(1).get(20, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder("CREATED", "PREPAID_PROVISION_LIMIT_EXCEEDED");
+        }
+        UUID source = jdbc.queryForObject("SELECT prepaid_balance_id FROM cards WHERE id = ?", UUID.class, card.id());
+        assertRechargeEffects(card.id(), source, 1);
+        assertThat(fundingSources.findById(source).orElseThrow().getBookedBalance()).isEqualByComparingTo("700");
+    }
+
+    @Test
+    void rechargeRejectsWrongCardTypesDatesStatusesAndInactiveProvision() throws Exception {
+        UUID agent = UUID.randomUUID();
+        var card = rechargeCard(agent, IdentificationLevel.ANONYMOUS, 29505);
+        UUID account = classicAccount(UUID.randomUUID(), "ACTIVE");
+        when(panGenerator.generateCandidateBytes())
+                .thenAnswer(i -> candidate(29506).getBytes(StandardCharsets.US_ASCII))
+                .thenAnswer(i -> candidate(29507).getBytes(StandardCharsets.US_ASCII));
+        var classic = panAttribution.execute(attempt ->
+                attempt.assign(last4 -> panFixtureCard(account, last4, CardType.CLASSIC))).getId();
+        var virtual = panAttribution.execute(attempt ->
+                attempt.assign(last4 -> panFixtureCard(account, last4, CardType.VIRTUAL))).getId();
+        for (UUID id : List.of(UUID.randomUUID(), classic, virtual)) {
+            assertRechargeRefusal(() -> rechargeAs(agent, id, "wrong-card", 100, "wrong-card-recharge-key"),
+                    "CARD_NOT_FOUND");
+        }
+        UUID source = jdbc.queryForObject("SELECT prepaid_balance_id FROM cards WHERE id = ?", UUID.class, card.id());
+        try (var connection = panAdmin();
+             var statement = connection.prepareStatement("UPDATE cards SET status = ?, expiration_date = ? WHERE id = ?")) {
+            statement.setObject(3, card.id());
+            for (String status : List.of("BLOCKED", "EXPIRED", "ACTIVE")) {
+                statement.setString(1, status);
+                statement.setObject(2, status.equals("ACTIVE")
+                        ? java.time.LocalDate.now(java.time.ZoneOffset.UTC).minusDays(1) : card.expirationDate());
+                statement.executeUpdate();
+                String code = status.equals("EXPIRED") || status.equals("ACTIVE") ? "CARD_EXPIRED" : "CARD_NOT_ACTIVE";
+                assertRechargeRefusal(() -> rechargeAs(agent, card.id(), "inactive-card", 100, "inactive-card-recharge-key"), code);
+            }
+            statement.setObject(2, java.time.LocalDate.now(java.time.ZoneOffset.UTC));
+            statement.executeUpdate();
+        }
+        new TransactionTemplate(transactionManager).executeWithoutResult(tx ->
+                fundingSources.findByIdForUpdate(source).orElseThrow().block());
+        assertRechargeRefusal(() -> rechargeAs(agent, card.id(), "inactive-provision", 100, "inactive-provision-key"),
+                "PREPAID_BALANCE_NOT_ACTIVE");
+        assertRechargeEffects(card.id(), source, 0);
+        var closed = rechargeCard(agent, IdentificationLevel.ANONYMOUS, 29508);
+        when(cardPending.checkPendingOperations(closed.id())).thenReturn(ma.cartati.issuer.account.service.ClosureCheckResult.CLEAR);
+        asAuditActor(agent, "AGENT", () -> cardClosure.close(closed.id(), "BANK_INITIATIVE", "recharge-test-close-key"));
+        assertRechargeRefusal(() -> rechargeAs(agent, closed.id(), "closed-card", 100, "closed-card-recharge"),
+                "CARD_NOT_ACTIVE");
+    }
+
+    @Test
+    void rechargeRollsBackWhenLedgerAuditOrIdempotencyInsertFails() throws Exception {
+        UUID agent = UUID.randomUUID();
+        var card = rechargeCard(agent, IdentificationLevel.ANONYMOUS, 29504);
+        UUID source = jdbc.queryForObject("SELECT prepaid_balance_id FROM cards WHERE id = ?", UUID.class, card.id());
+        try (var connection = panAdmin(); var statement = connection.createStatement()) {
+            for (String table : List.of("ledger_entries", "audit_events", "idempotency_records")) {
+                statement.execute("REVOKE INSERT ON " + table + " FROM issuer_core_app");
+                try {
+                    assertRechargeRefusal(() -> rechargeAs(agent, card.id(), "recharge-rollback", 1000,
+                            "recharge-rollback-key"), "RECHARGE_UNAVAILABLE");
+                } finally {
+                    statement.execute("GRANT INSERT ON " + table + " TO issuer_core_app");
+                }
+                assertThat(fundingSources.findById(source).orElseThrow().getBookedBalance()).isZero();
+                assertRechargeEffects(card.id(), source, 0);
+                assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE resource_key = ?",
+                        Integer.class, source.toString())).isZero();
+            }
+        }
+    }
+
+    private ma.cartati.issuer.card.dto.IssuedCard rechargeCard(UUID agent, IdentificationLevel level, int candidateId)
+            throws SQLException {
+        provisionPanPolicy();
+        UUID holder = level == IdentificationLevel.VERIFIED ? verifiedOpeningClient(agent) : UUID.randomUUID();
+        allowOpening(agent, holder);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i -> candidate(candidateId).getBytes(StandardCharsets.US_ASCII));
+        var result = new java.util.concurrent.atomic.AtomicReference<ma.cartati.issuer.card.dto.IssuedCard>();
+        asAuditActor(agent, "AGENT", () -> result.set(classicIssuance().issuePrepaid(holder, level, "recharge-issue-" + candidateId)));
+        return result.get();
+    }
+
+    private ma.cartati.issuer.card.recharge.RechargeService.Result rechargeAs(
+            UUID agent, UUID card, String operation, long amount, String key) {
+        when(depositActor.currentActor()).thenReturn(Optional.of(new AuthenticatedIdentityContext.Actor(agent, "AGENT")));
+        var result = new java.util.concurrent.atomic.AtomicReference<ma.cartati.issuer.card.recharge.RechargeService.Result>();
+        asAuditActor(agent, "AGENT", () -> result.set(recharges.recharge(card, operation, amount, "MAD", key)));
+        return result.get();
+    }
+
+    private static void assertRechargeRefusal(Runnable action, String expected) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(ma.cartati.issuer.card.recharge.RechargeRejection.class,
+                failure -> assertThat(failure.code().name()).isEqualTo(expected));
+    }
+
+    private void assertRechargeEffects(UUID card, UUID source, int expected) {
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM prepaid_recharges WHERE prepaid_balance_id = ?",
+                Integer.class, source)).isEqualTo(expected);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM ledger_entries WHERE funding_source_id = ? AND entry_type = 'RECHARGE'
+                    AND direction = 'CREDIT'
+                """, Integer.class, source)).isEqualTo(expected);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_events WHERE resource_id = ? AND action = 'CARD_RECHARGE'",
+                Integer.class, card)).isEqualTo(expected);
+    }
+
+    private ma.cartati.issuer.card.service.CardIssuanceService classicIssuance() {
+        return new ma.cartati.issuer.card.service.CardIssuanceService(openingAccess, fundingSources, repository,
+                cardPolicies, panAttribution, classicIdempotency, auditWriter, cardVerification, prepaidBalances,
+                new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules(),
+                java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC), 5);
+    }
+
+    @Test
+    void prepaidIssuesBothLevelsWithoutAccountAndReplaysMaskedSnapshot(CapturedOutput output) throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID anonymous = UUID.randomUUID();
+        UUID verified = verifiedOpeningClient(agent);
+        allowOpening(agent, anonymous);
+        allowOpening(agent, verified);
+        var service = classicIssuance();
+        var counter = new AtomicInteger(28701);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i ->
+                candidate(counter.getAndIncrement()).getBytes(StandardCharsets.US_ASCII));
+        long nonces = panNoncePosition();
+        asAuditActor(agent, "AGENT", () -> {
+            var first = service.issuePrepaid(anonymous, IdentificationLevel.ANONYMOUS, "prepaid-issue-anonymous");
+            assertThat(service.issuePrepaid(anonymous, IdentificationLevel.ANONYMOUS, "prepaid-issue-anonymous"))
+                    .isEqualTo(first);
+            assertThatThrownBy(() -> service.issuePrepaid(anonymous, IdentificationLevel.VERIFIED, "prepaid-issue-anonymous"))
+                    .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+            var second = service.issuePrepaid(verified, IdentificationLevel.VERIFIED, "prepaid-issue-verified");
+            assertPrepaidIssuance(first, IdentificationLevel.ANONYMOUS, 50000, 200000, 100000);
+            assertPrepaidIssuance(second, IdentificationLevel.VERIFIED, 200000, 1000000, 2000000);
+        });
+        assertThat(panNoncePosition()).isEqualTo(nonces + 2);
+        assertThat(openingSuccessCount(agent)).isEqualTo(2);
+        assertThat(jdbc.queryForList("SELECT response_snapshot FROM idempotency_records WHERE actor_id = ?",
+                String.class, agent.toString())).hasSize(2).allSatisfy(snapshot ->
+                        assertThat(snapshot).contains("maskedPan", "identificationLevel")
+                                .doesNotContain("accountId", "cvv", candidate(28701), candidate(28702)));
+        assertThat(output.getAll()).doesNotContain(candidate(28701), candidate(28702));
+    }
+
+    private void assertPrepaidIssuance(ma.cartati.issuer.card.dto.IssuedCard response,
+            IdentificationLevel level, long daily, long monthly, long maximum) {
+        assertThat(response.accountId()).isNull();
+        assertThat(response.type()).isEqualTo(CardType.PREPAID);
+        assertThat(response.status().name()).isEqualTo("ACTIVE");
+        assertThat(response.identificationLevel()).isEqualTo(level);
+        assertThat(response.currency()).isEqualTo("MAD");
+        assertThat(response.expirationDate().toString()).isEqualTo("2031-12-31");
+        jdbc.queryForObject("""
+                SELECT f.booked_balance, f.reserved_amount, f.status, f.holder_id,
+                       p.daily_cents, p.monthly_cents, p.provision_max_cents, v.key_id,
+                       (SELECT count(*) FROM ledger_entries WHERE funding_source_id = f.id) AS movements
+                FROM cards c JOIN prepaid_balances b ON b.id = c.prepaid_balance_id
+                JOIN funding_sources f ON f.id = b.id
+                JOIN card_limit_policies p ON p.id = c.policy_id
+                JOIN card_cvv_versions v ON v.card_id = c.id
+                WHERE c.id = ?
+                """, (row, index) -> {
+                    assertThat(row.getBigDecimal("booked_balance")).isZero();
+                    assertThat(row.getBigDecimal("reserved_amount")).isZero();
+                    assertThat(row.getString("status")).isEqualTo("ACTIVE");
+                    assertThat(row.getObject("holder_id", UUID.class)).isEqualTo(response.holderId());
+                    assertThat(row.getLong("daily_cents")).isEqualTo(daily);
+                    assertThat(row.getLong("monthly_cents")).isEqualTo(monthly);
+                    assertThat(row.getLong("provision_max_cents")).isEqualTo(maximum);
+                    assertThat(row.getObject("key_id", UUID.class)).isEqualTo(CVV_VERSION);
+                    assertThat(row.getLong("movements")).isZero();
+                    return true;
+                }, response.id());
+    }
+
+    @Test
+    void prepaidRefusesIneligibleTargetsAndInconsistentLevelWithoutEffects() throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID client = UUID.randomUUID();
+        UUID rejected = UUID.randomUUID();
+        allowOpening(agent, client);
+        allowOpening(agent, rejected);
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            var identity = new IdentityVerification(rejected);
+            identity.reject(agent, NOW);
+            repository.saveAndFlush(identity);
+        });
+        var service = classicIssuance();
+        String key = "prepaid-eligibility-test";
+        assertClassicRefusal(() -> service.issuePrepaid(client, IdentificationLevel.VERIFIED, key), "INVALID_REQUEST");
+        assertClassicRefusal(() -> service.issuePrepaid(rejected, IdentificationLevel.ANONYMOUS, key), "IDENTITY_REJECTED");
+        when(openingAccess.findTarget(client)).thenReturn(Optional.empty());
+        assertClassicRefusal(() -> service.issuePrepaid(client, IdentificationLevel.ANONYMOUS, key), "CLIENT_NOT_FOUND");
+        when(openingAccess.findTarget(client)).thenReturn(Optional.of(new AccountOpeningAccess.Target("ADMIN", "ACTIVE")));
+        assertClassicRefusal(() -> service.issuePrepaid(client, IdentificationLevel.ANONYMOUS, key), "CLIENT_NOT_FOUND");
+        when(openingAccess.findTarget(client)).thenReturn(Optional.of(new AccountOpeningAccess.Target("CLIENT", "BLOCKED")));
+        assertClassicRefusal(() -> service.issuePrepaid(client, IdentificationLevel.ANONYMOUS, key), "CLIENT_NOT_ACTIVE");
+        org.mockito.Mockito.verifyNoInteractions(panGenerator);
+        assertThat(openingSuccessCount(agent)).isZero();
+    }
+
+    @Test
+    void concurrentPrepaidIntentsCreateOneProvisionAndOneAudit() throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID client = UUID.randomUUID();
+        allowOpening(agent, client);
+        var service = classicIssuance();
+        var counter = new AtomicInteger(28710);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i ->
+                candidate(counter.getAndIncrement()).getBytes(StandardCharsets.US_ASCII));
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var jobs = new java.util.ArrayList<java.util.concurrent.Future<String>>();
+            for (String key : List.of("prepaid-concurrent-one", "prepaid-concurrent-two")) {
+                jobs.add(executor.submit(() -> {
+                    try {
+                        asAuditActor(agent, "AGENT", () -> service.issuePrepaid(client, IdentificationLevel.ANONYMOUS, key));
+                        return "CREATED";
+                    } catch (ma.cartati.issuer.card.service.CardIssuanceException failure) {
+                        return failure.reason().name();
+                    }
+                }));
+            }
+            assertThat(List.of(jobs.get(0).get(20, TimeUnit.SECONDS), jobs.get(1).get(20, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder("CREATED", "PREPAID_CARD_ALREADY_EXISTS");
+        }
+        assertPrepaidCounts(client, agent, 1);
+    }
+
+    @Test
+    void prepaidMissingCvvPolicyRollsBackEntireIssuance() throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID client = UUID.randomUUID();
+        allowOpening(agent, client);
+        var service = classicIssuance();
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i -> candidate(28720).getBytes(StandardCharsets.US_ASCII));
+        long nonces = panNoncePosition();
+        try (var connection = panAdmin(); var statement = connection.createStatement()) {
+            statement.execute("DELETE FROM card_cvv_policy");
+            try {
+                asAuditActor(agent, "AGENT", () -> assertClassicRefusal(
+                        () -> service.issuePrepaid(client, IdentificationLevel.ANONYMOUS, "prepaid-cvv-failure-test"),
+                        "CARD_ISSUANCE_UNAVAILABLE"));
+            } finally {
+                provisionPanPolicy();
+            }
+        }
+        assertThat(panNoncePosition()).isEqualTo(nonces + 1);
+        assertPrepaidCounts(client, agent, 0);
+    }
+
+    private void assertPrepaidCounts(UUID holder, UUID agent, int expected) {
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM cards WHERE holder_id = ?", Integer.class, holder))
+                .isEqualTo(expected);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM prepaid_balances b JOIN funding_sources f ON f.id = b.id WHERE f.holder_id = ?
+                """, Integer.class, holder)).isEqualTo(expected);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE actor_id = ?",
+                Integer.class, agent.toString())).isEqualTo(expected);
+        assertThat(openingSuccessCount(agent)).isEqualTo(expected);
+    }
+
+    @Test
+    void cvvRotationPreservesEarlierCardsAndWorksAcrossInstances(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path path) throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID holder = verifiedOpeningClient(agent);
+        allowOpening(agent, holder);
+        UUID account = classicAccount(holder, "ACTIVE");
+        var issuance = classicIssuance();
+        when(panGenerator.generateCandidateBytes())
+                .thenAnswer(i -> candidate(27402).getBytes(StandardCharsets.US_ASCII))
+                .thenAnswer(i -> candidate(27403).getBytes(StandardCharsets.US_ASCII));
+        writePanFixture(path, (byte) 1, (byte) 2, PAN_SIGNER);
+        try (var node = panInstance(path, PAN_ENV);
+             var connection = panAdmin();
+             var update = connection.prepareStatement("UPDATE card_cvv_policy SET key_id = ? WHERE singleton")) {
+            var verifier = node.getBean(ma.cartati.issuer.card.security.CardVerificationService.class);
+            asAuditActor(agent, "AGENT", () -> {
+                var card = issuance.issueClassic(account, "cvv-version-one-key");
+                var expiration = java.time.YearMonth.from(card.expirationDate());
+                assertThat(verifier.verify(candidate(27402).getBytes(StandardCharsets.US_ASCII), expiration,
+                        new byte[] {'2', '9', '7'})).contains(card.id());
+                assertThat(verifier.verify(candidate(27402).getBytes(StandardCharsets.US_ASCII), expiration,
+                        new byte[] {'2', '9', '8'})).isEmpty();
+            });
+            update.setObject(1, NEXT_CVV_VERSION);
+            update.executeUpdate();
+            try {
+                asAuditActor(agent, "AGENT", () -> {
+                    var card = issuance.issueClassic(account, "cvv-version-two-key");
+                    var expiration = java.time.YearMonth.from(card.expirationDate());
+                    assertThat(verifier.verify(candidate(27403).getBytes(StandardCharsets.US_ASCII), expiration,
+                            new byte[] {'4', '4', '7'})).contains(card.id());
+                    var old = issuance.issueClassic(account, "cvv-version-one-key");
+                    assertThat(verifier.verify(candidate(27402).getBytes(StandardCharsets.US_ASCII), expiration,
+                            new byte[] {'2', '9', '7'})).contains(old.id());
+                });
+                PanManifestFixture.key(path, "cvv", NEXT_CVV_VERSION, (byte) 6);
+                assertThatThrownBy(() -> verifier.verify(candidate(27403).getBytes(StandardCharsets.US_ASCII),
+                        java.time.YearMonth.of(2031, 12), new byte[] {'4', '4', '7'}))
+                        .isInstanceOf(IllegalStateException.class).hasMessage("Card key verification unavailable");
+            } finally {
+                update.setObject(1, CVV_VERSION);
+                update.executeUpdate();
+            }
+        }
+    }
+
+    @Test
+    void cvvPolicyCannotBeChangedByApplicationAndLegacyCardHasNoBinding(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path path) throws Exception {
+        provisionPanPolicy();
+        UUID account = classicAccount(UUID.randomUUID(), "ACTIVE");
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i -> candidate(27401).getBytes(StandardCharsets.US_ASCII));
+        var legacy = panAttribution.execute(attempt ->
+                attempt.assign(last4 -> panFixtureCard(account, last4, CardType.CLASSIC)));
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM card_cvv_versions WHERE card_id = ?",
+                Integer.class, legacy.getId())).isZero();
+        writePanFixture(path, (byte) 1, (byte) 2, PAN_SIGNER);
+        try (var node = panInstance(path, PAN_ENV)) {
+            assertThat(node.getBean(ma.cartati.issuer.card.security.CardVerificationService.class)
+                    .verify(candidate(27401).getBytes(StandardCharsets.US_ASCII),
+                            java.time.YearMonth.from(legacy.getExpirationDate()), new byte[] {'0', '0', '0'}))
+                    .isEmpty();
+        }
+        for (String sql : List.of("UPDATE card_cvv_policy SET key_id = key_id",
+                "UPDATE card_cvv_versions SET key_id = key_id", "DELETE FROM card_cvv_versions",
+                "INSERT INTO card_cvv_versions SELECT card_id, key_id FROM card_cvv_versions")) {
+            assertThatThrownBy(() -> jdbc.execute(sql))
+                    .isInstanceOf(org.springframework.dao.DataAccessException.class)
+                    .hasRootCauseInstanceOf(SQLException.class);
+        }
+    }
+
+    @Test
+    void classicIssuanceIsMaskedAuditedAtomicAndIdempotent(CapturedOutput output) throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID holder = verifiedOpeningClient(agent);
+        allowOpening(agent, holder);
+        UUID account = classicAccount(holder, "ACTIVE");
+        UUID differentAccount = classicAccount(holder, "ACTIVE");
+        var service = classicIssuance();
+        String firstPan = candidate(24201);
+        String secondPan = candidate(24202);
+        when(panGenerator.generateCandidateBytes())
+                .thenAnswer(i -> firstPan.getBytes(StandardCharsets.US_ASCII))
+                .thenAnswer(i -> firstPan.getBytes(StandardCharsets.US_ASCII))
+                .thenAnswer(i -> secondPan.getBytes(StandardCharsets.US_ASCII));
+        long before = panNoncePosition();
+        String key = "classic-http-unit-issue";
+        asAuditActor(agent, "AGENT", () -> {
+            var first = service.issueClassic(account, key);
+            assertThat(first.holderId()).isEqualTo(holder);
+            assertThat(first.accountId()).isEqualTo(account);
+            assertThat(first.maskedPan()).isEqualTo("************" + firstPan.substring(12));
+            assertThat(first.expirationDate()).isEqualTo(java.time.YearMonth.from(NOW.atOffset(java.time.ZoneOffset.UTC))
+                    .plusYears(5).atEndOfMonth());
+            assertThat(service.issueClassic(account, key)).isEqualTo(first);
+            assertThat(jdbc.queryForObject("SELECT key_id FROM card_cvv_versions WHERE card_id = ?",
+                    UUID.class, first.id())).isEqualTo(CVV_VERSION);
+            assertThatThrownBy(() -> service.issueClassic(differentAccount, key))
+                    .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+            var second = service.issueClassic(account, "classic-next-card-key");
+            assertThat(second.id()).isNotEqualTo(first.id());
+            assertThat(second.maskedPan()).isEqualTo("************" + secondPan.substring(12));
+        });
+        assertThat(panNoncePosition() - before).isEqualTo(3L);
+        assertThat(accounts.findById(account).orElseThrow().getBookedBalance()).isEqualByComparingTo("0");
+        assertThat(accounts.findById(account).orElseThrow().getReservedAmount()).isEqualByComparingTo("0");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM cards WHERE account_id = ?", Integer.class, account))
+                .isEqualTo(2);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM audit_events WHERE actor_id = ? AND action = 'CARD_ISSUANCE'
+                    AND resource_type = 'CARD' AND transaction_id IS NULL
+                """, Integer.class, agent)).isEqualTo(2);
+        assertThat(jdbc.queryForList("SELECT response_snapshot FROM idempotency_records WHERE actor_id = ?",
+                String.class, agent.toString())).hasSize(2).allSatisfy(snapshot ->
+                        assertThat(snapshot).contains("maskedPan").doesNotContain(firstPan, secondPan, "cvv", "ciphertext"));
+        assertThat(output.getAll()).doesNotContain(firstPan, secondPan, key);
+    }
+
+    @Test
+    void classicRefusesIneligibleTargetsAndAccountsBeforeNonce() throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID verified = verifiedOpeningClient(agent);
+        allowOpening(agent, verified);
+        UUID active = classicAccount(verified, "ACTIVE");
+        UUID blocked = classicAccount(verified, "BLOCKED");
+        UUID closed = classicAccount(verified, "CLOSED");
+        UUID unverified = UUID.randomUUID();
+        UUID unverifiedAccount = classicAccount(unverified, "ACTIVE");
+        when(openingAccess.findTarget(unverified)).thenReturn(Optional.of(new AccountOpeningAccess.Target("CLIENT", "ACTIVE")));
+        var service = classicIssuance();
+        long before = panNoncePosition();
+        String key = "classic-validation-key";
+        assertClassicRefusal(() -> service.issueClassic(UUID.randomUUID(), key), "ACCOUNT_NOT_FOUND");
+        assertClassicRefusal(() -> service.issueClassic(blocked, key), "ACCOUNT_NOT_ACTIVE");
+        assertClassicRefusal(() -> service.issueClassic(closed, key), "ACCOUNT_NOT_ACTIVE");
+        assertClassicRefusal(() -> service.issueClassic(unverifiedAccount, key), "IDENTITY_NOT_VERIFIED");
+        when(openingAccess.findTarget(verified)).thenReturn(Optional.empty());
+        assertClassicRefusal(() -> service.issueClassic(active, key), "CLIENT_NOT_FOUND");
+        when(openingAccess.findTarget(verified)).thenReturn(Optional.of(new AccountOpeningAccess.Target("ADMIN", "ACTIVE")));
+        assertClassicRefusal(() -> service.issueClassic(active, key), "CLIENT_NOT_FOUND");
+        when(openingAccess.findTarget(verified)).thenReturn(Optional.of(new AccountOpeningAccess.Target("CLIENT", "BLOCKED")));
+        assertClassicRefusal(() -> service.issueClassic(active, key), "CLIENT_NOT_ACTIVE");
+        when(openingAccess.authenticatedActor()).thenReturn(Optional.of(new AccountOpeningAccess.Actor(verified, "CLIENT")));
+        assertThatThrownBy(() -> service.issueClassic(active, key))
+                .isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
+        org.mockito.Mockito.verifyNoInteractions(panGenerator);
+        assertThat(panNoncePosition()).isEqualTo(before);
+    }
+
+    @Test
+    void classicAuditFailureRollsBackAndMissingPolicyDoesNotReserveNonce() throws SQLException {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID holder = verifiedOpeningClient(agent);
+        allowOpening(agent, holder);
+        UUID account = classicAccount(holder, "ACTIVE");
+        var service = classicIssuance();
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i -> candidate(24301).getBytes(StandardCharsets.US_ASCII));
+        long before = panNoncePosition();
+        try (var connection = panAdmin(); var statement = connection.createStatement()) {
+            statement.execute("REVOKE INSERT ON audit_events FROM issuer_core_app");
+            try {
+                asAuditActor(agent, "AGENT", () -> assertClassicRefusal(
+                        () -> service.issueClassic(account, "classic-audit-failure"), "CARD_ISSUANCE_UNAVAILABLE"));
+            } finally {
+                statement.execute("GRANT INSERT ON audit_events TO issuer_core_app");
+            }
+        }
+        assertThat(panNoncePosition() - before).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM cards WHERE account_id = ?", Integer.class, account)).isZero();
+        assertThat(openingSuccessCount(agent)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE actor_id = ?",
+                Integer.class, agent.toString())).isZero();
+
+        var noPolicy = org.mockito.Mockito.mock(CardLimitPolicyRepository.class);
+        when(noPolicy.findByTypeAndIdentificationLevelAndRevision(CardType.CLASSIC, null, 1))
+                .thenReturn(Optional.empty());
+        var withoutPolicy = new ma.cartati.issuer.card.service.CardIssuanceService(
+                openingAccess, fundingSources, repository, noPolicy, panAttribution, classicIdempotency,
+                auditWriter, cardVerification, prepaidBalances, new com.fasterxml.jackson.databind.ObjectMapper(),
+                java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC), 5);
+        assertClassicRefusal(() -> withoutPolicy.issueClassic(account, "classic-policy-failure"), "CARD_ISSUANCE_UNAVAILABLE");
+        assertThat(panNoncePosition() - before).isEqualTo(1L);
+    }
+
+    private UUID classicAccount(UUID holder, String status) {
+        return new TransactionTemplate(transactionManager).execute(tx -> {
+            var account = new BankAccount(holder, numbers.nextAccountNumber(), UUID.randomUUID(), NOW);
+            if ("BLOCKED".equals(status)) {
+                account.block();
+            } else if ("CLOSED".equals(status)) {
+                account.close(UUID.randomUUID(), NOW);
+            }
+            return accounts.save(account).getId();
+        });
+    }
+
+    @Test
+    void concurrentClassicIntentsOnOneAccountCanBothSucceed() throws Exception {
+        provisionPanPolicy();
+        UUID agent = UUID.randomUUID();
+        UUID holder = verifiedOpeningClient(agent);
+        allowOpening(agent, holder);
+        UUID account = classicAccount(holder, "ACTIVE");
+        var service = classicIssuance();
+        var counter = new AtomicInteger(24401);
+        when(panGenerator.generateCandidateBytes()).thenAnswer(i ->
+                candidate(counter.getAndIncrement()).getBytes(StandardCharsets.US_ASCII));
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = executor.submit(() -> asClassicAgent(service, agent, account, "classic-concurrent-one"));
+            var second = executor.submit(() -> asClassicAgent(service, agent, account, "classic-concurrent-two"));
+            assertThat(first.get(20, TimeUnit.SECONDS).id()).isNotEqualTo(second.get(20, TimeUnit.SECONDS).id());
+        }
+        assertThat(counter.get()).isEqualTo(24403);
+        assertThat(openingSuccessCount(agent)).isEqualTo(2);
+        assertThat(accounts.findById(account).orElseThrow().getBookedBalance()).isEqualByComparingTo("0");
+    }
+
+    private ma.cartati.issuer.card.dto.IssuedCard asClassicAgent(
+            ma.cartati.issuer.card.service.CardIssuanceService service, UUID actor, UUID account, String key) {
+        var result = new java.util.concurrent.atomic.AtomicReference<ma.cartati.issuer.card.dto.IssuedCard>();
+        asAuditActor(actor, "AGENT", () -> result.set(service.issueClassic(account, key)));
+        return result.get();
+    }
+
+    private static void assertClassicRefusal(Runnable action, String reason) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(
+                ma.cartati.issuer.card.service.CardIssuanceException.class,
+                failure -> assertThat(failure.reason().name()).isEqualTo(reason));
+    }
+
     private Card panFixtureCard(UUID accountId, String last4, CardType type) {
         var account = accounts.findById(accountId).orElseThrow();
         var expiry = java.time.LocalDate.of(2027, 1, 1);
@@ -1149,6 +2553,14 @@ class IdentityVerificationPostgresTests {
             registerFixtureBinding(binding, PAN_AES, "aes", (byte) 1);
             registerFixtureBinding(binding, PAN_HMAC_PRIMARY, "hmac", (byte) 2);
             registerFixtureBinding(binding, PAN_HMAC_SECONDARY, "hmac", (byte) 3);
+            registerFixtureBinding(binding, CVV_VERSION, "cvv", (byte) 4);
+            registerFixtureBinding(binding, NEXT_CVV_VERSION, "cvv", (byte) 5);
+            try (var cvv = connection.prepareStatement("""
+                    INSERT INTO public.card_cvv_policy VALUES (TRUE, ?) ON CONFLICT (singleton) DO NOTHING
+                    """)) {
+                cvv.setObject(1, CVV_VERSION);
+                cvv.executeUpdate();
+            }
             UUID initial = UUID.randomUUID();
             statement.setObject(1, initial);
             statement.setObject(2, PAN_AES);
@@ -1643,10 +3055,14 @@ class IdentityVerificationPostgresTests {
         PanManifestFixture.key(directory, "aes", PAN_AES, aes);
         PanManifestFixture.key(directory, "hmac", PAN_HMAC_PRIMARY, hmac);
         PanManifestFixture.key(directory, "hmac", PAN_HMAC_SECONDARY, (byte) 3);
+        PanManifestFixture.key(directory, "cvv", CVV_VERSION, (byte) 4);
+        PanManifestFixture.key(directory, "cvv", NEXT_CVV_VERSION, (byte) 5);
         PanManifestFixture.manifest(directory, signer, PAN_ENV, PAN_GENERATION,
                 PanManifestFixture.line(PAN_ENV, "aes", PAN_AES, aes)
                         + PanManifestFixture.line(PAN_ENV, "hmac", PAN_HMAC_PRIMARY, hmac)
-                        + PanManifestFixture.line(PAN_ENV, "hmac", PAN_HMAC_SECONDARY, (byte) 3));
+                        + PanManifestFixture.line(PAN_ENV, "hmac", PAN_HMAC_SECONDARY, (byte) 3)
+                        + PanManifestFixture.line(PAN_ENV, "cvv", CVV_VERSION, (byte) 4)
+                        + PanManifestFixture.line(PAN_ENV, "cvv", NEXT_CVV_VERSION, (byte) 5));
     }
 
     @AfterAll
@@ -3217,6 +4633,11 @@ class IdentityVerificationPostgresTests {
 
     @TestConfiguration(proxyBeanMethods = false)
     static class ConcurrentReadsConfiguration {
+
+        @Bean
+        com.fasterxml.jackson.databind.ObjectMapper oppositionSnapshotMapper() {
+            return new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        }
 
         @Bean
         ConcurrentReads concurrentReads() {

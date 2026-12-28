@@ -46,6 +46,31 @@ public class AuditEventWriter {
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
+    public void recordCardIssuance(UUID cardId) {
+        insertSuccess(event(AuditAction.CARD_ISSUANCE, AuditResourceType.CARD, cardId, null, AuditOutcome.SUCCESS, null));
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void recordCardRecharge(UUID cardId) {
+        insertSuccess(event(AuditAction.CARD_RECHARGE, AuditResourceType.CARD, cardId, null, AuditOutcome.SUCCESS, null));
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void recordCardOpposition(UUID cardId) {
+        insertSuccess(event(AuditAction.CARD_OPPOSITION, AuditResourceType.CARD, cardId, null, AuditOutcome.SUCCESS, null));
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void recordCardClosure(UUID cardId) {
+        insertSuccess(event(AuditAction.CARD_CLOSURE, AuditResourceType.CARD, cardId, null, AuditOutcome.SUCCESS, null));
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void recordCardReveal(UUID cardId) {
+        insertSuccess(event(AuditAction.CARD_REVEAL, AuditResourceType.CARD, cardId, null, AuditOutcome.SUCCESS, null));
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
     public void recordStatusChange(AuditAction action, UUID accountId, AuditBusinessReason reason) {
         var actor = actors.requireActor();
         insertSuccess(new AuditEvent(actor.id(), actor.role(), action, AuditResourceType.BANK_ACCOUNT, accountId,
@@ -100,8 +125,9 @@ public class AuditEventWriter {
         }
         try {
             var resource = switch (action) {
-                case ACCOUNT_LIST_VIEW -> AuditResourceType.CLIENT;
+                case ACCOUNT_LIST_VIEW, CARD_LIST_VIEW -> AuditResourceType.CLIENT;
                 case ACCOUNT_VIEW, ACCOUNT_BALANCE_VIEW, ACCOUNT_OPERATIONS_VIEW -> AuditResourceType.BANK_ACCOUNT;
+                case CARD_VIEW, CARD_PREPAID_BALANCE_VIEW -> AuditResourceType.CARD;
                 default -> throw new IllegalArgumentException("Invalid consultation audit action");
             };
             var outcome = allowed ? AuditOutcome.SUCCESS : AuditOutcome.REJECTED;

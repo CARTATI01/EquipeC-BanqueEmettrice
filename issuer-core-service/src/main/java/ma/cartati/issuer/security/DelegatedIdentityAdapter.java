@@ -35,7 +35,8 @@ class DelegatedIdentityAdapter implements AuthenticatedIdentityContext, Identity
 
     @Override
     public Optional<AccountOpeningAccess.Actor> authenticatedActor() {
-        return currentActor().map(actor -> new AccountOpeningAccess.Actor(actor.id(), actor.role()));
+        return delegatedAuthentication().map(authentication -> (UserProfile) authentication.getPrincipal())
+                .map(profile -> new AccountOpeningAccess.Actor(profile.id(), profile.role(), profile.status()));
     }
 
     @Override

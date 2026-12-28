@@ -18,3 +18,15 @@ springdoc:
     - /api/accounts/{id}/block
     - /api/accounts/{id}/unblock
     - /api/clients/{id}/identity
+    - /api/cards
+    - /api/cards/me
+    - /api/cards/{id}
+    - /api/cards/{id}/prepaid-balance
+    - /api/cards/{id}/block
+    - /api/cards/{id}/closure
+    - /api/cards/{id}/recharges
+    - /api/cards/classic
+    - /api/cards/prepaid
+    - /api/cards/virtual
+    - /api/cards/{id}/sensitive-details/requests
+    - /api/cards/{id}/sensitive-details/requests/{requestId}/consume

@@ -3,6 +3,7 @@ package ma.cartati.issuer.integration;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -21,6 +22,13 @@ public class UserServiceClient {
     private static final Set<String> ROLES = Set.of("CLIENT", "AGENT", "ADMIN");
 
     private final RestClient client;
+    private final boolean tls;
+    private boolean isolatedHttpReauthentication;
+
+    @Value("${issuer.card.reveal.allow-isolated-http:false}")
+    void setIsolatedHttpReauthentication(boolean allowed) {
+        isolatedHttpReauthentication = allowed;
+    }
 
     public UserServiceClient(RestClient.Builder builder,
             @Value("${issuer.user-service.base-url}") URI baseUrl,
@@ -41,7 +49,62 @@ public class UserServiceClient {
                 .proxy(HttpClient.Builder.NO_PROXY)
                 .build());
         factory.setReadTimeout(readTimeout);
+        tls = "https".equalsIgnoreCase(baseUrl.getScheme());
         client = builder.baseUrl(baseUrl.toString()).requestFactory(factory).build();
+    }
+
+    /** Confirms a fresh login without returning credentials or the newly issued token to the caller. */
+    public void confirmClientLogin(UUID expectedClient, String currentBearer, char[] password) {
+        try {
+            if (!tls && !isolatedHttpReauthentication) {
+                throw new Failure(HttpStatus.SERVICE_UNAVAILABLE);
+            }
+            UserProfile current = currentUser(currentBearer);
+            requireActiveClient(expectedClient, current);
+            if (current.phoneNumber() == null || current.phoneNumber().isBlank()) {
+                throw new Failure(HttpStatus.SERVICE_UNAVAILABLE);
+            }
+            LoginToken token = client.post().uri("/api/auth/login")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .accept(MediaType.APPLICATION_JSON)
+                    .body(new LoginCredentials(current.phoneNumber(), password))
+                    .exchange((request, response) -> switch (response.getStatusCode().value()) {
+                        case 200 -> response.bodyTo(LoginToken.class);
+                        case 202, 400, 401, 403, 423 -> throw new Failure(HttpStatus.FORBIDDEN);
+                        default -> throw new Failure(HttpStatus.SERVICE_UNAVAILABLE);
+                    });
+            if (token == null || token.accessToken() == null || token.accessToken().isBlank()) {
+                throw new Failure(HttpStatus.SERVICE_UNAVAILABLE);
+            }
+            requireActiveClient(expectedClient, currentUser(token.accessToken()));
+        } catch (RestClientException failure) {
+            throw new Failure(HttpStatus.SERVICE_UNAVAILABLE);
+        } finally {
+            if (password != null) {
+                Arrays.fill(password, '\0');
+            }
+        }
+    }
+
+    private static void requireActiveClient(UUID expectedClient, UserProfile profile) {
+        if (!profile.id().equals(expectedClient) || !"CLIENT".equals(profile.role())
+                || !"ACTIVE".equals(profile.status())) {
+            throw new Failure(HttpStatus.FORBIDDEN);
+        }
+    }
+
+    private record LoginCredentials(String phoneNumber, char[] password) {
+        @Override
+        public String toString() {
+            return "LoginCredentials[redacted]";
+        }
+    }
+
+    private record LoginToken(String accessToken) {
+        @Override
+        public String toString() {
+            return "LoginToken[redacted]";
+        }
     }
 
     public UserProfile currentUser(String bearer) {
@@ -87,9 +150,18 @@ public class UserServiceClient {
         }
     }
 
-    public record UserProfile(UUID id, String role, String status) {
+    public record UserProfile(UUID id, String role, String status, String phoneNumber) {
+        public UserProfile(UUID id, String role, String status) {
+            this(id, role, status, null);
+        }
+
         public UserProfile(UUID id, String role) {
-            this(id, role, null);
+            this(id, role, null, null);
+        }
+
+        @Override
+        public String toString() {
+            return "UserProfile[redacted]";
         }
     }
 

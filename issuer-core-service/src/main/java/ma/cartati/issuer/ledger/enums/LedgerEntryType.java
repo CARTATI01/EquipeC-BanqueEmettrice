@@ -4,5 +4,10 @@ public enum LedgerEntryType {
     DEPOSIT,
     RECHARGE,
     CAPTURE,
-    REFUND
+    REFUND,
+    CLOSURE;
+
+    public LedgerDirection direction() {
+        return this == CAPTURE || this == CLOSURE ? LedgerDirection.DEBIT : LedgerDirection.CREDIT;
+    }
 }

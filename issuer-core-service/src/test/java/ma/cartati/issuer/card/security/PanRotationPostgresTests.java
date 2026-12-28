@@ -68,7 +68,15 @@ class PanRotationPostgresTests {
             createProtectedCard(tx, app, expired, aes, old, null, (byte) 1);
             createProtectedCard(tx, app, closed, aes, old, null, (byte) 2);
             admin.update("UPDATE cards SET status = 'EXPIRED' WHERE id = ?", expired);
-            admin.update("UPDATE cards SET status = 'CLOSED' WHERE id = ?", closed);
+            new TransactionTemplate(new org.springframework.jdbc.datasource.DataSourceTransactionManager(
+                    java.util.Objects.requireNonNull(admin.getDataSource()))).executeWithoutResult(status -> {
+                admin.update("UPDATE cards SET status = 'CLOSED' WHERE id = ?", closed);
+                admin.update("""
+                        UPDATE funding_sources SET status = 'CLOSED'
+                        WHERE id = (SELECT prepaid_balance_id FROM cards WHERE id = ?)
+                        """, closed);
+                admin.update("INSERT INTO card_closures VALUES (?, ?, 'BANK_INITIATIVE', now())", closed, UUID.randomUUID());
+            });
 
             var held = new CountDownLatch(1);
             var release = new CountDownLatch(1);

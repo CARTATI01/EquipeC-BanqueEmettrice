@@ -1,4 +1,4 @@
-# Explicit opt-in overlay for an isolated development database provisioned through V26.
+# Opt-in for isolated development after PAN and CVV policies are provisioned.
 services:
   issuer-core-service:
     environment:
@@ -9,9 +9,14 @@ services:
       ISSUER_CARD_CRYPTO_GENERATION: "${PAN_LOCAL_GENERATION:?Specify the provisioned generation}"
       ISSUER_CARD_CRYPTO_TRUST_KEY: "${PAN_LOCAL_TRUST_KEY:?Supply the independently distributed public key}"
     volumes:
-      - type: bind
-        source: "${PAN_LOCAL_KEY_DIRECTORY:?Specify the protected directory outside the repository}"
+      - type: volume
+        source: issuer_pan_cvv_keys
         target: /run/cartati/pan-keys
         read_only: true
-        bind:
-          create_host_path: false
+        volume:
+          nocopy: true
+
+volumes:
+  issuer_pan_cvv_keys:
+    external: true
+    name: "${PAN_LOCAL_KEY_VOLUME:-cartati-pan-cvv-dev}"

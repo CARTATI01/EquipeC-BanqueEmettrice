@@ -7,7 +7,7 @@ import ma.cartati.issuer.common.UniqueConstraint;
 import ma.cartati.issuer.funding.entity.FundingSource;
 import ma.cartati.issuer.funding.repository.FundingSourceRepository;
 import ma.cartati.issuer.ledger.entity.LedgerEntry;
-import ma.cartati.issuer.ledger.enums.LedgerDirection;
+import ma.cartati.issuer.card.entity.PrepaidBalance;
 import ma.cartati.issuer.ledger.enums.LedgerEntryType;
 import ma.cartati.issuer.ledger.repository.LedgerEntryRepository;
 import org.springframework.stereotype.Service;
@@ -31,7 +31,10 @@ public class LedgerEntryService {
         if (!fundingSources.isLockedForUpdate(lockedSource)) {
             throw new IllegalStateException("Ledger writes require the current funding source lock");
         }
-        var direction = type == LedgerEntryType.CAPTURE ? LedgerDirection.DEBIT : LedgerDirection.CREDIT;
+        if (type == LedgerEntryType.CLOSURE && !(lockedSource instanceof PrepaidBalance)) {
+            throw new IllegalArgumentException("Closure restitution requires a prepaid balance");
+        }
+        var direction = type.direction();
         var entry = new LedgerEntry(lockedSource.getId(), operationId, transactionId, amount,
                 lockedSource.getCurrency().getCurrencyCode(), direction, type, originalEntryId, createdAt);
         if (type == LedgerEntryType.CAPTURE && entries.hasCapture(entry.getFundingSourceId(), entry.getTransactionId())) {

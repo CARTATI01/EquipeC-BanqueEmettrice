@@ -1023,7 +1023,7 @@ paths:
 
 
         Opposition : les nouvelles autorisations sont refusées. Les opérations historiques et remboursements éligibles
-        restent traçables. Déblocage non prévu par cette version.'
+        restent traçables. Opposition définitive. Même clé et même motif : succès historique.'
       operationId: post_api_cards__id__block
       parameters:
       - name: id
@@ -1033,6 +1033,17 @@ paths:
           type: string
           minLength: 1
       - $ref: '#/components/parameters/ClientIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  enum: [LOST, STOLEN, SUSPECTED_FRAUD, SECURITY_COMPROMISE, CUSTOMER_REQUEST]
       responses:
         '200':
           description: Succès
@@ -1041,7 +1052,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Card'
         '400':
-          description: Requête invalide
+          description: INVALID_REQUEST (motif absent ou invalide, identifiant ou clé invalide)
           content:
             application/json:
               schema:
@@ -1065,7 +1076,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: Conflit métier ou idempotence
+          description: CARD_ALREADY_BLOCKED, CARD_EXPIRED, CARD_NOT_ACTIVE ou IDEMPOTENCY_CONFLICT
           content:
             application/json:
               schema:
@@ -1204,16 +1215,184 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
       x-source-contract: Equipe C - proposition interne 0.2.0
+  /api/cards/{id}/sensitive-details/requests:
+    post:
+      tags: [Cartes]
+      operationId: createCardRevealRequest
+      description: >-
+        CLIENT titulaire uniquement, sous TLS hors développement isolé.
+        Disponible uniquement après activation explicite.
+        Ouvre une demande à usage unique valable deux minutes pour une carte et une source actives. La carte doit être non expirée.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+      responses:
+        '201':
+          description: Demande créée
+          headers:
+            Cache-Control:
+              schema: {type: string, example: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CardRevealTicket'
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTHENTICATION_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: CARD_NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '406':
+          description: NOT_ACCEPTABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: CARD_REVEAL_INELIGIBLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: CARD_REVEAL_UNAVAILABLE ou USER_SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/cards/{id}/sensitive-details/requests/{requestId}/consume:
+    post:
+      tags: [Cartes]
+      operationId: consumeCardRevealRequest
+      description: >-
+        CLIENT titulaire uniquement, sous TLS hors développement isolé.
+        Disponible uniquement après activation explicite.
+        Confirme le mot de passe auprès du User Service. Trois tentatives par client et par couple client–carte sur cinq minutes. Consommation unique et audit avant restitution. Affichage temporaire de 30 secondes.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+      - name: requestId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CardRevealPassword'
+      responses:
+        '200':
+          description: Données de carte
+          headers:
+            Cache-Control:
+              schema: {type: string, example: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CardSensitiveDetails'
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTHENTICATION_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: CARD_NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '406':
+          description: NOT_ACCEPTABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: CARD_REVEAL_INELIGIBLE ou CARD_REVEAL_REQUEST_UNUSABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          description: UNSUPPORTED_MEDIA_TYPE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: CARD_REVEAL_RATE_LIMITED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: CARD_REVEAL_UNAVAILABLE ou USER_SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/cards/{id}/closure:
     post:
       tags:
       - Prépayées
-      summary: Clôturer et restituer la provision
-      description: 'Accès : AGENT. Aucune réservation active; restitution simulée atomique et unique.
-
-
-        Carte prépayée seulement : clôture et restitution simulée atomiques, aucun autre mouvement après clôture sans
-        procédure d’anomalie validée. Si solde nul, aucune écriture de restitution nécessaire.'
+      summary: Clôturer une carte
+      description: >
+        Accès AGENT. Pour CLASSIC et VIRTUAL, clôture définitive depuis ACTIVE, BLOCKED ou EXPIRED après
+        vérification des opérations non finalisées par identifiant de carte. Motifs CUSTOMER_REQUEST et BANK_INITIATIVE.
+        Reçu à zéro sans operationId, sans mouvement financier. Le même motif et la même clé restituent le reçu
+        historique. Le contrôle indisponible entraîne un 503.
+        Pour PREPAID, les règles de restitution restent applicables : aucune réservation active, restitution
+        simulée atomique et unique, aucune écriture de restitution si le solde est nul, aucun autre mouvement
+        après clôture sans procédure d’anomalie validée.
       operationId: post_api_cards__id__closure
       parameters:
       - name: id
@@ -2040,6 +2219,24 @@ components:
       description: Identité de service reconciliation-service exclusivement pour les lectures internes du ledger.
         Mécanisme interservices à valider.
   schemas:
+    CardRevealTicket:
+      type: object
+      required: [requestId, expiresAt]
+      properties:
+        requestId: {type: string, format: uuid}
+        expiresAt: {type: string, format: date-time}
+    CardRevealPassword:
+      type: object
+      required: [password]
+      properties:
+        password: {type: string, format: password, writeOnly: true, minLength: 1, maxLength: 256}
+    CardSensitiveDetails:
+      type: object
+      required: [pan, expirationDate, cvv]
+      properties:
+        pan: {type: string, pattern: '^[0-9]{16}$'}
+        expirationDate: {type: string, format: date}
+        cvv: {type: string, pattern: '^[0-9]{3}$'}
     Error:
       type: object
       required:

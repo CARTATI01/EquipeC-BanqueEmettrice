@@ -46,6 +46,60 @@ class IssuerOpenApiConfiguration {
         return api -> {
             ModelConverters.getInstance().read(ApiError.class).forEach(api.getComponents()::addSchemas);
             var paths = api.getPaths();
+            var reveal = paths.get("/api/cards/{id}/sensitive-details/requests");
+            if (reveal != null) {
+                documentCardReveal(reveal.getPost(), false);
+                documentCardReveal(paths.get("/api/cards/{id}/sensitive-details/requests/{requestId}/consume").getPost(), true);
+            }
+            var closure = paths.get("/api/cards/{id}/closure");
+            if (closure != null) {
+                var close = closure.getPost();
+                describe(close, "Cartes", "Clôturer une carte", "AGENT. Motif CUSTOMER_REQUEST ou BANK_INITIATIVE. "
+                        + "Contrôle des opérations par carte. Pour PREPAID, restitution de la provision active sans "
+                        + "réservations. Le reçu historique indique le montant en centimes et, pour un montant positif, "
+                        + "l’identifiant stable de la restitution.");
+                close.setSecurity(List.of(new SecurityRequirement().addList("bearerAuth")));
+                error(close, "400", "INVALID_REQUEST");
+                error(close, "401", "AUTHENTICATION_REQUIRED");
+                error(close, "403", "ACCESS_DENIED");
+                error(close, "404", "CARD_NOT_FOUND");
+                error(close, "409", "CARD_ALREADY_CLOSED, CARD_NOT_CLOSABLE, CARD_HAS_PENDING_OPERATIONS, "
+                        + "PREPAID_BALANCE_NOT_ACTIVE, PREPAID_BALANCE_HAS_RESERVATIONS, IDEMPOTENCY_CONFLICT");
+                error(close, "503", "CARD_CLOSURE_UNAVAILABLE, USER_SERVICE_UNAVAILABLE");
+            }
+            var opposition = paths.get("/api/cards/{id}/block");
+            if (opposition != null) {
+                documentCardOpposition(opposition.getPost());
+            }
+            if (paths.get("/api/cards/me") != null) {
+                var mine = paths.get("/api/cards/me").getGet();
+                var listing = paths.get("/api/cards").getGet();
+                var card = paths.get("/api/cards/{id}").getGet();
+                var prepaidBalance = paths.get("/api/cards/{id}/prepaid-balance").getGet();
+                cardConsultation(mine, "Cartes", "Consulter mes cartes",
+                        "CLIENT. Tri par date d’émission décroissante et UUID croissant. PAN masqué.");
+                cardConsultation(listing, "Cartes", "Lister les cartes d’un client",
+                        "AGENT. Le client peut être inactif. Tri par date d’émission décroissante et UUID croissant.");
+                cardConsultation(card, "Cartes", "Consulter une carte",
+                        "AGENT ou CLIENT propriétaire. Statut persistant et date d’expiration. PAN masqué.");
+                cardConsultation(prepaidBalance, "Prépayées", "Consulter la provision prépayée",
+                        "AGENT ou CLIENT propriétaire. Soldes en centimes MAD. Route réservée au produit PREPAID.");
+                error(listing, "404", "CLIENT_NOT_FOUND");
+                error(card, "404", "CARD_NOT_FOUND");
+                error(prepaidBalance, "404", "CARD_NOT_FOUND");
+            }
+            var prepaid = paths.get("/api/cards/prepaid");
+            if (prepaid != null) {
+                documentPrepaidIssuance(prepaid.getPost());
+            }
+            var virtual = paths.get("/api/cards/virtual");
+            if (virtual != null) {
+                documentVirtualIssuance(virtual.getPost());
+            }
+            var recharge = paths.get("/api/cards/{id}/recharges");
+            if (recharge != null) {
+                documentRecharge(recharge.getPost());
+            }
             var identityPath = paths.get("/api/clients/{id}/identity");
             var identity = identityPath.getGet();
             identity.setOperationId("get_api_clients__id__identity");
@@ -127,6 +181,106 @@ class IssuerOpenApiConfiguration {
         };
     }
 
+    private static void documentCardOpposition(Operation operation) {
+        describe(operation, "Cartes", "Mettre une carte en opposition",
+                "AGENT ou CLIENT propriétaire. Opposition définitive d’une carte active et non expirée. "
+                + "Même clé et même motif : succès historique.");
+        operation.setSecurity(List.of(new SecurityRequirement().addList("bearerAuth")));
+        operation.getParameters().forEach(parameter -> {
+            if ("id".equals(parameter.getName())) {
+                uuid(parameter.getSchema());
+            } else if (HttpInputs.IDEMPOTENCY_KEY.equals(parameter.getName())) {
+                parameter.getSchema().setMinLength(16);
+                parameter.getSchema().setMaxLength(128);
+                parameter.setDescription("Une occurrence par requête. Une même clé avec un motif différent produit un 409.");
+            }
+        });
+        error(operation, "400", "INVALID_REQUEST");
+        error(operation, "401", "AUTHENTICATION_REQUIRED");
+        error(operation, "403", "ACCESS_DENIED");
+        error(operation, "404", "CARD_NOT_FOUND");
+        error(operation, "409", "CARD_ALREADY_BLOCKED, CARD_EXPIRED, CARD_NOT_ACTIVE, IDEMPOTENCY_CONFLICT");
+        error(operation, "503", "USER_SERVICE_UNAVAILABLE, CARD_OPPOSITION_UNAVAILABLE");
+    }
+
+    private static void cardConsultation(Operation operation, String tag, String title, String description) {
+        describe(operation, tag, title, description);
+        operation.setSecurity(List.of(new SecurityRequirement().addList("bearerAuth")));
+        if (operation.getParameters() != null) {
+            operation.getParameters().forEach(parameter -> uuid(parameter.getSchema()));
+        }
+        error(operation, "400", "INVALID_REQUEST");
+        error(operation, "401", "AUTHENTICATION_REQUIRED");
+        error(operation, "403", "ACCESS_DENIED");
+        error(operation, "503", "USER_SERVICE_UNAVAILABLE, CARD_READ_UNAVAILABLE");
+    }
+
+    private static void documentVirtualIssuance(Operation operation) {
+        describe(operation, "Cartes", "Émettre une carte virtuelle",
+                "CLIENT actif et vérifié, propriétaire d’un compte MAD actif. "
+                + "Expiration UTC au plus à 24 heures. Budget en centimes limité par la politique et le solde "
+                + "disponible. Aucun débit ni réservation. Le rejeu restitue l’expiration initiale.");
+        operation.setSecurity(List.of(new SecurityRequirement().addList("bearerAuth")));
+        operation.getParameters().stream()
+                .filter(parameter -> HttpInputs.IDEMPOTENCY_KEY.equals(parameter.getName()))
+                .forEach(parameter -> {
+                    parameter.setDescription("Une seule occurrence. Une demande différente avec la même clé produit un 409.");
+                    parameter.getSchema().setMinLength(16);
+                    parameter.getSchema().setMaxLength(128);
+                });
+        error(operation, "400", "INVALID_REQUEST, INVALID_VIRTUAL_REQUEST");
+        error(operation, "401", "AUTHENTICATION_REQUIRED");
+        error(operation, "403", "ACCESS_DENIED");
+        error(operation, "404", "ACCOUNT_NOT_FOUND");
+        error(operation, "409", "CLIENT_NOT_ACTIVE, ACCOUNT_NOT_ACTIVE, IDENTITY_NOT_VERIFIED, "
+                + "VIRTUAL_BUDGET_EXCEEDS_AVAILABLE_BALANCE, IDEMPOTENCY_CONFLICT");
+        error(operation, "503", "USER_SERVICE_UNAVAILABLE, CARD_ISSUANCE_UNAVAILABLE");
+    }
+
+    private static void documentPrepaidIssuance(Operation operation) {
+        describe(operation, "Cartes", "Émettre une carte prépayée",
+                "AGENT. Le niveau d’identification est contrôlé côté serveur. Provision indépendante à zéro en MAD, "
+                + "sans compte classique. Une carte non clôturée par titulaire. Le rejeu restitue le succès initial.");
+        operation.setSecurity(List.of(new SecurityRequirement().addList("bearerAuth")));
+        operation.getParameters().stream()
+                .filter(parameter -> HttpInputs.IDEMPOTENCY_KEY.equals(parameter.getName()))
+                .forEach(parameter -> {
+                    parameter.setDescription("Une seule occurrence. Même clé et même demande : réponse historique.");
+                    parameter.getSchema().setMinLength(16);
+                    parameter.getSchema().setMaxLength(128);
+                });
+        error(operation, "400", "INVALID_REQUEST");
+        error(operation, "401", "AUTHENTICATION_REQUIRED");
+        error(operation, "403", "ACCESS_DENIED");
+        error(operation, "404", "CLIENT_NOT_FOUND");
+        error(operation, "409", "CLIENT_NOT_ACTIVE, IDENTITY_REJECTED, PREPAID_CARD_ALREADY_EXISTS, IDEMPOTENCY_CONFLICT");
+        error(operation, "503", "USER_SERVICE_UNAVAILABLE, CARD_ISSUANCE_UNAVAILABLE");
+    }
+
+    private static void documentRecharge(Operation operation) {
+        describe(operation, "Prépayées", "Recharger une carte prépayée",
+                "AGENT. Espèces simulées, MAD en centimes entiers. Carte active et non expirée. "
+                + "Le plafond s’applique au solde comptable. Même provision, opération, agent et montant : "
+                + "rejeu du 201 historique, y compris avec une nouvelle clé.");
+        operation.setSecurity(List.of(new SecurityRequirement().addList("bearerAuth")));
+        operation.getParameters().forEach(parameter -> {
+            if ("id".equals(parameter.getName())) {
+                uuid(parameter.getSchema());
+            } else if (HttpInputs.IDEMPOTENCY_KEY.equals(parameter.getName())) {
+                parameter.getSchema().setMinLength(16);
+                parameter.getSchema().setMaxLength(128);
+                parameter.setDescription("Une occurrence. Une demande différente avec la même clé produit un 409.");
+            }
+        });
+        error(operation, "400", "INVALID_REQUEST");
+        error(operation, "401", "AUTHENTICATION_REQUIRED");
+        error(operation, "403", "ACCESS_DENIED");
+        error(operation, "404", "CARD_NOT_FOUND");
+        error(operation, "409", "CARD_NOT_ACTIVE, CARD_EXPIRED, PREPAID_BALANCE_NOT_ACTIVE, "
+                + "PREPAID_PROVISION_LIMIT_EXCEEDED, IDEMPOTENCY_CONFLICT");
+        error(operation, "503", "USER_SERVICE_UNAVAILABLE, RECHARGE_UNAVAILABLE");
+    }
+
     private static void documentIdentityDecision(Operation operation) {
         operation.setOperationId("put_api_clients__id__identity");
         operation.setSecurity(List.of(new SecurityRequirement().addList("bearerAuth")));
@@ -203,6 +357,25 @@ class IssuerOpenApiConfiguration {
 
     private static void cents(Schema<?> schema, String description, long example) {
         schema.description(description + " en centimes.").minimum(BigDecimal.ZERO).example(example);
+    }
+
+    private static void documentCardReveal(Operation operation, boolean consume) {
+        operation.setSecurity(List.of(new SecurityRequirement().addList("bearerAuth")));
+        operation.getResponses().get(consume ? "200" : "201").addHeaderObject("Cache-Control",
+                new io.swagger.v3.oas.models.headers.Header().schema(new StringSchema().example("no-store")));
+        error(operation, "400", "INVALID_REQUEST");
+        error(operation, "401", "AUTHENTICATION_REQUIRED");
+        error(operation, "403", "ACCESS_DENIED");
+        error(operation, "404", "CARD_NOT_FOUND");
+        error(operation, "406", "NOT_ACCEPTABLE");
+        error(operation, "409", consume ? "CARD_REVEAL_INELIGIBLE, CARD_REVEAL_REQUEST_UNUSABLE"
+                : "CARD_REVEAL_INELIGIBLE");
+        if (consume) {
+            error(operation, "415", "UNSUPPORTED_MEDIA_TYPE");
+            error(operation, "429", "CARD_REVEAL_RATE_LIMITED");
+        }
+        error(operation, "500", "INTERNAL_ERROR");
+        error(operation, "503", "CARD_REVEAL_UNAVAILABLE, USER_SERVICE_UNAVAILABLE");
     }
 
     private static void error(Operation operation, String status, String codes) {

@@ -55,7 +55,7 @@ public class LedgerEntry {
         this.operationId = reference(operationId);
         this.type = Objects.requireNonNull(type, "type");
         this.direction = Objects.requireNonNull(direction, "direction");
-        var expectedDirection = type == LedgerEntryType.CAPTURE ? LedgerDirection.DEBIT : LedgerDirection.CREDIT;
+        var expectedDirection = type.direction();
         if (direction != expectedDirection) {
             throw new IllegalArgumentException("Invalid ledger direction");
         }

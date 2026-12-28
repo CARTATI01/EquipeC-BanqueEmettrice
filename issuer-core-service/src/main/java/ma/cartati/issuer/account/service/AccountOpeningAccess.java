@@ -8,7 +8,10 @@ public interface AccountOpeningAccess {
 
     Optional<Target> findTarget(UUID clientId);
 
-    record Actor(UUID id, String role) {
+    record Actor(UUID id, String role, String status) {
+        public Actor(UUID id, String role) {
+            this(id, role, null);
+        }
     }
 
     record Target(String role, String status) {

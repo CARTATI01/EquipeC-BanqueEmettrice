@@ -39,6 +39,24 @@ public class PanCryptography {
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
+    public byte[] decryptForReveal(UUID requestId, UUID clientId, UUID cardId) {
+        lockPolicy();
+        var encrypted = jdbc.queryForObject("SELECT * FROM public.read_reveal_pan(?, ?)", (row, index) -> {
+            if (row.getInt("format_version") != 1) {
+                throw new IllegalStateException("Card details unavailable");
+            }
+            return new PanCiphertext(row.getString("aes_key_id"), row.getBytes("nonce"),
+                    row.getBytes("ciphertext_and_tag"));
+        }, requestId, clientId);
+        byte[] material = keys.read(UUID.fromString(encrypted.keyVersion()), "aes");
+        try {
+            return crypto.decrypt(cardId, encrypted, PanKeyFiles.key(material, "AES"));
+        } finally {
+            wipe(material);
+        }
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
     public ProtectedPan prepare(UUID cardId, byte[] pan) {
         if (!PanLuhn.isValidAscii(pan)) {
             throw new IllegalArgumentException("Invalid candidate PAN");

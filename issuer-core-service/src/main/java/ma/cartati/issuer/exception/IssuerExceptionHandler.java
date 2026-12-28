@@ -6,6 +6,11 @@ import ma.cartati.issuer.account.service.BankAccountService.OpeningRejected;
 import ma.cartati.issuer.account.service.BankAccountService.OpeningUnavailable;
 import ma.cartati.issuer.account.service.BankAccountReadException;
 import ma.cartati.issuer.account.service.AccountStatusException;
+import ma.cartati.issuer.card.service.CardIssuanceException;
+import ma.cartati.issuer.card.service.CardReadException;
+import ma.cartati.issuer.card.service.CardOppositionException;
+import ma.cartati.issuer.card.service.CardClosureException;
+import ma.cartati.issuer.card.recharge.RechargeRejection;
 import ma.cartati.issuer.deposit.service.DepositRejection;
 import ma.cartati.issuer.audit.service.AuditEventWriter.SuccessAuditUnavailable;
 import ma.cartati.issuer.idempotency.service.IdempotencyService.IdempotencyConflictException;
@@ -87,6 +92,31 @@ public class IssuerExceptionHandler {
         return error(failure.status(), failure.code(), failure.getMessage());
     }
 
+    @ExceptionHandler(CardIssuanceException.class)
+    ResponseEntity<ApiError> cardIssuance(CardIssuanceException failure) {
+        return error(failure.reason().status(), failure.reason().name(), failure.getMessage());
+    }
+
+    @ExceptionHandler(CardReadException.class)
+    ResponseEntity<ApiError> cardRead(CardReadException failure) {
+        return error(failure.status(), failure.code().name(), failure.getMessage());
+    }
+
+    @ExceptionHandler(CardOppositionException.class)
+    ResponseEntity<ApiError> cardOpposition(CardOppositionException failure) {
+        return error(failure.status(), failure.code().name(), failure.getMessage());
+    }
+
+    @ExceptionHandler(CardClosureException.class)
+    ResponseEntity<ApiError> cardClosure(CardClosureException failure) {
+        return error(failure.status(), failure.code().name(), failure.getMessage());
+    }
+
+    @ExceptionHandler(RechargeRejection.class)
+    ResponseEntity<ApiError> rechargeRejected(RechargeRejection failure) {
+        return error(failure.status(), failure.code().name(), failure.getMessage());
+    }
+
     @ExceptionHandler(AccountStatusException.class)
     ResponseEntity<ApiError> accountStatus(AccountStatusException failure) {
         return error(HttpStatus.valueOf(failure.getStatusCode().value()), failure.code().name(), failure.getReason());
@@ -134,6 +164,11 @@ public class IssuerExceptionHandler {
             case 403 -> securityError(HttpStatus.FORBIDDEN);
             default -> securityError(HttpStatus.SERVICE_UNAVAILABLE);
         };
+    }
+
+    @ExceptionHandler(ma.cartati.issuer.card.service.CardRevealException.class)
+    ResponseEntity<ApiError> cardRevealFailure(ma.cartati.issuer.card.service.CardRevealException failure) {
+        return error(failure.status(), failure.getMessage(), failure.status().getReasonPhrase());
     }
 
     @ExceptionHandler(DataAccessException.class)
