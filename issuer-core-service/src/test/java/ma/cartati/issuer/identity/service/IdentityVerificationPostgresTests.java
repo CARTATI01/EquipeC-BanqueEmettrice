@@ -4043,6 +4043,10 @@ class IdentityVerificationPostgresTests {
             assertThat(all).hasSize(2).allMatch(event -> correlation.equals(event.transactionId()));
             assertThat(auditReader.find(filters, 0, 1)).containsExactly(all.get(0));
             assertThat(auditReader.find(filters, 1, 1)).containsExactly(all.get(1));
+            assertThat(auditReader.findPage(filters, 0, 1)).containsExactlyElementsOf(all);
+            assertThat(auditReader.findPage(filters, 0, 100)).containsExactlyElementsOf(all);
+            assertThat(auditReader.findById(all.getFirst().id())).contains(all.getFirst());
+            assertThat(auditReader.findById(UUID.randomUUID())).isEmpty();
             assertThatThrownBy(() -> auditReader.find(filters, 0, 101))
                     .isInstanceOf(IllegalArgumentException.class);
         });

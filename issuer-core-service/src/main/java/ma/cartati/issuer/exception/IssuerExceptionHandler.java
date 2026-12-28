@@ -44,6 +44,11 @@ import org.springframework.transaction.CannotCreateTransactionException;
 @RestControllerAdvice
 public class IssuerExceptionHandler {
 
+    @ExceptionHandler(ma.cartati.issuer.audit.controller.AuditEventController.AuditEventNotFound.class)
+    ResponseEntity<ApiError> auditEventNotFound() {
+        return error(HttpStatus.NOT_FOUND, "AUDIT_EVENT_NOT_FOUND", "Evenement d'audit introuvable");
+    }
+
     private static final Logger log = LoggerFactory.getLogger(IssuerExceptionHandler.class);
 
     @ExceptionHandler({MethodArgumentNotValidException.class, HandlerMethodValidationException.class,

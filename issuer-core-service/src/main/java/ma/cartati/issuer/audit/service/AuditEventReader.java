@@ -11,6 +11,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class AuditEventReader {
+    private static final org.slf4j.Logger SECURITY = org.slf4j.LoggerFactory.getLogger("security.audit-access");
     private final AuditEventRepository events;
     private final AuditActorContext actors;
 
@@ -21,9 +22,31 @@ public class AuditEventReader {
 
     @Transactional(readOnly = true)
     public List<AuditEventView> find(AuditEventFilter filter, int offset, int limit) {
-        if (actors.requireActor().role() != AuditActorRole.ADMIN) {
+        requireAdmin();
+        return events.find(filter, offset, limit);
+    }
+
+    @Transactional(readOnly = true)
+    public List<AuditEventView> findPage(AuditEventFilter filter, int offset, int limit) {
+        var actor = requireAdmin();
+        var rows = events.findWithLookahead(filter, offset, limit);
+        SECURITY.info("audit_list actorId={}", actor.id());
+        return rows;
+    }
+
+    @Transactional(readOnly = true)
+    public java.util.Optional<AuditEventView> findById(java.util.UUID id) {
+        var actor = requireAdmin();
+        var event = events.findById(id);
+        SECURITY.info("audit_detail actorId={} eventId={} found={}", actor.id(), id, event.isPresent());
+        return event;
+    }
+
+    private AuditActorContext.Actor requireAdmin() {
+        var actor = actors.requireActor();
+        if (actor.role() != AuditActorRole.ADMIN) {
             throw new AccessDeniedException("Administrative audit access required");
         }
-        return events.find(filter, offset, limit);
+        return actor;
     }
 }

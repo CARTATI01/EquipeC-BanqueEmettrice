@@ -9,6 +9,8 @@ springdoc:
   override-with-generic-response: false
   auto-tag-classes: false
   paths-to-match:
+    - /api/audit/events
+    - /api/audit/events/{id}
     - /api/accounts
     - /api/accounts/me
     - /api/accounts/{id}

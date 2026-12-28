@@ -46,6 +46,23 @@ class IssuerOpenApiConfiguration {
         return api -> {
             ModelConverters.getInstance().read(ApiError.class).forEach(api.getComponents()::addSchemas);
             var paths = api.getPaths();
+            for (String path : List.of("/api/audit/events", "/api/audit/events/{id}")) {
+                var audit = paths.get(path);
+                if (audit == null) {
+                    continue;
+                }
+                var operation = audit.getGet();
+                operation.setSecurity(List.of(new SecurityRequirement().addList("bearerAuth")));
+                operation.getResponses().get("200").addHeaderObject("Cache-Control",
+                        new io.swagger.v3.oas.models.headers.Header().schema(new StringSchema().example("no-store")));
+                error(operation, "400", "INVALID_REQUEST");
+                error(operation, "401", "AUTHENTICATION_REQUIRED");
+                error(operation, "403", "ACCESS_DENIED");
+                error(operation, "503", "USER_SERVICE_UNAVAILABLE");
+                if (path.endsWith("/{id}")) {
+                    error(operation, "404", "AUDIT_EVENT_NOT_FOUND");
+                }
+            }
             var reveal = paths.get("/api/cards/{id}/sensitive-details/requests");
             if (reveal != null) {
                 documentCardReveal(reveal.getPost(), false);

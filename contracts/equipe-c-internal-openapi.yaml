@@ -25,6 +25,126 @@ tags:
 - name: Intégration interne
 - name: Identité proposée
 paths:
+  /api/audit/events:
+    get:
+      tags: [Audit]
+      operationId: listAuditEvents
+      description: ADMIN uniquement. Tri occurredAt DESC, id DESC. Borne from inclusive, to exclusive.
+      parameters:
+      - name: from
+        in: query
+        schema: {type: string, format: date-time}
+      - name: to
+        in: query
+        schema: {type: string, format: date-time}
+      - name: actorId
+        in: query
+        schema: {type: string, format: uuid}
+      - name: actorRole
+        in: query
+        schema: {type: string, enum: [CLIENT, AGENT, ADMIN]}
+      - name: action
+        in: query
+        schema: {type: string}
+      - name: resourceType
+        in: query
+        schema: {type: string, enum: [BANK_ACCOUNT, CLIENT, CARD]}
+      - name: resourceId
+        in: query
+        schema: {type: string, format: uuid}
+      - name: outcome
+        in: query
+        schema: {type: string, enum: [SUCCESS, REJECTED, FAILURE]}
+      - name: offset
+        in: query
+        schema: {type: integer, default: 0, minimum: 0}
+      - name: limit
+        in: query
+        schema: {type: integer, default: 25, minimum: 1, maximum: 100}
+      responses:
+        '200':
+          description: Événements du journal
+          headers:
+            Cache-Control:
+              schema: {type: string, example: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPage'
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTHENTICATION_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/audit/events/{id}:
+    get:
+      tags: [Audit]
+      operationId: getAuditEvent
+      description: ADMIN uniquement. Détail en lecture seule.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Événements du journal
+          headers:
+            Cache-Control:
+              schema: {type: string, example: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditDetail'
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTHENTICATION_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: AUDIT_EVENT_NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Service indisponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/accounts:
     post:
       tags:
@@ -2219,6 +2339,37 @@ components:
       description: Identité de service reconciliation-service exclusivement pour les lectures internes du ledger.
         Mécanisme interservices à valider.
   schemas:
+    AuditPage:
+      type: object
+      required: [items, offset, limit, hasMore]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditItem'
+        offset: {type: integer}
+        limit: {type: integer}
+        hasMore: {type: boolean}
+    AuditItem:
+      type: object
+      required: [id, actorId, actorRole, action, resourceType, resourceId, occurredAt, outcome]
+      properties:
+        id: {type: string, format: uuid}
+        actorId: {type: string, format: uuid}
+        actorRole: {type: string, enum: [CLIENT, AGENT, ADMIN]}
+        action: {type: string}
+        resourceType: {type: string, enum: [BANK_ACCOUNT, CLIENT, CARD]}
+        resourceId: {type: string, format: uuid}
+        occurredAt: {type: string, format: date-time}
+        outcome: {type: string, enum: [SUCCESS, REJECTED, FAILURE]}
+    AuditDetail:
+      type: object
+      required: [event]
+      properties:
+        event:
+          $ref: '#/components/schemas/AuditItem'
+        reasonCode: {type: string, nullable: true}
+        businessReasonCode: {type: string, nullable: true}
     CardRevealTicket:
       type: object
       required: [requestId, expiresAt]

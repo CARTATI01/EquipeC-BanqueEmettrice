@@ -26,13 +26,32 @@ public class AuditEventRepository {
     }
 
     public List<AuditEventView> find(AuditEventFilter filter, int offset, int limit) {
+        validatePage(offset, limit);
+        return search(filter, offset, limit, null);
+    }
+
+    public List<AuditEventView> findWithLookahead(AuditEventFilter filter, int offset, int limit) {
+        validatePage(offset, limit);
+        return search(filter, offset, limit + 1, null);
+    }
+
+    public java.util.Optional<AuditEventView> findById(java.util.UUID id) {
+        return search(new AuditEventFilter(null, null, null, null, null, null, null, null, null),
+                0, 1, java.util.Objects.requireNonNull(id)).stream().findFirst();
+    }
+
+    private static void validatePage(int offset, int limit) {
         if (offset < 0 || limit < 1 || limit > MAX_PAGE_SIZE) {
             throw new IllegalArgumentException("Audit page requires a non-negative offset and a limit from 1 to 100");
         }
+    }
+
+    private List<AuditEventView> search(AuditEventFilter filter, int offset, int limit, java.util.UUID id) {
         var criteria = entities.getCriteriaBuilder();
         var query = criteria.createQuery(AuditEventView.class);
         var event = query.from(AuditEvent.class);
         var matches = new ArrayList<Predicate>();
+        match(criteria, event, matches, "id", id);
         match(criteria, event, matches, "actorId", filter.actorId());
         match(criteria, event, matches, "actorRole", filter.actorRole());
         match(criteria, event, matches, "action", filter.action());

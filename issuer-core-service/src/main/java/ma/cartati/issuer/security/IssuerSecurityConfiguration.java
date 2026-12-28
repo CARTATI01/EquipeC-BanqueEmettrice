@@ -56,7 +56,9 @@ class IssuerSecurityConfiguration {
         var revealRequest = paths.matcher(HttpMethod.POST, "/api/cards/{id}/sensitive-details/requests");
         var revealConsume = paths.matcher(HttpMethod.POST, "/api/cards/{id}/sensitive-details/requests/{requestId}/consume");
         var revealRoutes = new OrRequestMatcher(revealRequest, revealConsume);
-        var protectedRoutes = new OrRequestMatcher(readIdentity, writeIdentity, openAccount, listAccounts,
+        var auditList = paths.matcher(HttpMethod.GET, "/api/audit/events");
+        var auditDetail = paths.matcher(HttpMethod.GET, "/api/audit/events/{id}");
+        var protectedRoutes = new OrRequestMatcher(auditList, auditDetail, readIdentity, writeIdentity, openAccount, listAccounts,
                 myAccounts, account, balance, blockAccount, unblockAccount, deposit, operations, issueClassic, issuePrepaid,
                 recharge, issueVirtual, myCards, listCards, card, prepaidBalance, opposeCard, closeCard);
         var deniedCards = new CardAccessDenialAudit(audit, myCards, listCards, card, prepaidBalance);
@@ -97,6 +99,7 @@ class IssuerSecurityConfiguration {
                     }
                     routes.dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                             .requestMatchers(paths.matcher(HttpMethod.GET, "/actuator/health")).permitAll()
+                            .requestMatchers(auditList, auditDetail).hasRole("ADMIN")
                             .requestMatchers(readIdentity).hasRole("AGENT")
                             .requestMatchers(writeIdentity).access(writeAuthorization)
                             .requestMatchers(openAccount, listAccounts, blockAccount, unblockAccount, deposit,
