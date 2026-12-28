@@ -53,14 +53,80 @@ individuels et un chiffre Luhn). Le BIN de simulation `95040001` est commun
 aux trois produits et doit être fourni dans `ISSUER_CARD_BIN`.
 `PanLuhn.isValid` vérifie le format et le chiffre de contrôle. L'émission
 transactionnelle et l'enregistrement de la plage côté Switch restent à
-raccorder. La canonisation du PAN dans le flux JWE, le
-CVV non conservé et sa validation, le canal de remise, la rotation et
-l'authentification des services restent à coordonner. Les contrôles
+raccorder. La canonisation du PAN dans le flux JWE, le raccordement de la
+vérification CVV à l'autorisation, le canal de remise et l'authentification
+interservices restent à coordonner. Les contrôles
 s'inspirent de PCI DSS 4.0.1, du secret professionnel de la loi 103-12
 et de la confidentialité de la loi 09-08. Ils n'établissent ni une
 qualification PCI ni un dispositif réglementaire AML complet.
 
+### Adaptateur JWE de l'émetteur
+
+La [fiche de transmission](transmission-personne-1.md) récapitule les
+routes, les composants à réutiliser et les conditions de clôture à fournir
+par le moteur monétique.
+
+Issuer Core dispose d'un adaptateur interne Nimbus JOSE+JWT. Il accepte
+JWE Compact avec les seuls paramètres protégés `alg`, `enc`, `kid`.
+`alg=RSA-OAEP-256`, `enc=A256GCM` et `kid=encryptionKeyId` sont
+obligatoires. Le moteur appellera `JweDecryptionService.verifyCard` après
+avoir authentifié et autorisé le Switch. Cette méthode compare le BIN et
+les quatre derniers chiffres au PAN, puis délègue la recherche et la
+vérification à `CardVerificationService` et `PanCardResolver`. Elle rend
+seulement l'UUID de carte si la vérification réussit. La validité métier du
+paiement et la protection anti-rejeu relèvent du moteur.
+
+Le décodeur d'essai accepte trois chaînes JSON, `pan`, `cvv` et
+`expiration` au format `YYYY-MM`. Il est isolé derrière le décodeur de
+payload et activable via `issuer.card.jwe.draft-payload-enabled`. Ce format
+reste à confirmer avec A et B. Les enveloppes invalides donnent un refus
+générique. L'adaptateur efface les buffers qu'il maîtrise après traitement.
+La journalisation des corps HTTP, requêtes, erreurs et traces sur ce parcours
+doit être exclue jusque dans le socle.
+
+Activer les composants internes via `issuer.card.jwe.enabled=true` dans un
+environnement isolé. Dans une configuration externe, renseigner
+`issuer.card.jwe.active-kid` et, sous `issuer.card.jwe.keys`, une entrée
+par kid avec `private-key-file`, `expires-at` et `decrypt-until`.
+Le fichier de clé est un PKCS#8 DER RSA d'au moins 2048 bits, à chemin
+absolu, réservé au compte du service, monté en lecture seule hors Git et
+des images. Ce fournisseur de fichiers vise le développement isolé.
+L'environnement partagé requiert un fournisseur et une procédure de
+provisionnement approuvés avec le socle.
+
+Pour une rotation, distribuer d'abord le nouveau jeu sur toutes les
+instances, puis basculer le kid publié. Conserver l'ancien kid et sa clé
+pour le déchiffrement jusqu'à `decrypt-until`, puis les retirer. Les
+changements de configuration nécessitent un redémarrage. Les kids sont
+attribués une seule fois. Le contrôle des réattributions entre déploiements,
+le délai de recouvrement et la révocation d'urgence restent des procédures
+à valider. Le cache consommateur proposé est de cinq minutes au plus, borné
+par `expiresAt`.
+
+Le contrôleur préparé pour `GET /api/card-encryption-keys/current`
+est désactivé par défaut via `issuer.card.jwe.publication-enabled` et
+reste refusé par Spring Security tant que l'autorisation B–C est absente.
+Il projette uniquement le JWK RSA public et son kid. Aucune route
+d'autorisation de paiement n'est ouverte par cet adaptateur. Avant
+raccordement, convenir aussi du lien entre l'enveloppe et le contexte
+transactionnel, du comportement en cas de rechiffrement lors d'une reprise
+et du mapping des refus vers A.
+
 ### Persistance et rotation du PAN
+
+`POST /api/cards/classic` crée uniquement une carte interne et renvoie
+un HTTP 201 masqué. Aucun CVV, PAN complet ou identifiant de clé ne figure
+dans la réponse, le snapshot ou l'audit d'émission. Le statut ACTIVE ne
+donne pas accès au paiement. Le parcours reste désactivé par défaut et
+ne doit pas être activé dans l'environnement partagé.
+
+`CardIssuanceService` combine l'identité déléguée, le verrou de source,
+le catalogue V21, `CardPanAttribution.executeIdempotent`,
+`CardVerificationService.bindForIssuance` et `AuditEventWriter.recordCardIssuance`.
+Pour PREPAID et VIRTUAL, réutiliser
+ces briques et la projection masquée en conservant les contrôles
+spécifiques de chaque produit. Le schéma V29 enregistre l'audit sans
+introduire d'écriture de ledger pour CLASSIC.
 
 `CardPanRepository` insère la protection puis les empreintes dans une
 transaction déjà active. Le compte applicatif dispose uniquement d'INSERT
@@ -366,6 +432,101 @@ un compte opérateur sans héritage depuis le compte Flyway ni depuis
 le compte applicatif. Il lui accorde CONNECT sur la base et USAGE sur
 le schéma si nécessaire, puis uniquement
 `GRANT INSERT ON public.pan_key_bindings TO issuer_core_pan_operator`.
+
+### Vérification CVV interne
+
+V30 étend le manifeste signé et le registre avec l'usage `cvv`.
+L'opérateur génère du matériel 256 bits indépendant et le distribue par
+fichier protégé `cvv-<uuid>.key` avec son entrée dans le manifeste signé.
+Une instance vérifie le fichier et le registre avant tout usage. Les clés
+CVV historiques doivent rester disponibles tant qu'une carte correspondante
+doit pouvoir être vérifiée. Le propriétaire Flyway ou le DBA autorisé
+provisionne la ligne unique de `card_cvv_policy` avec l'UUID enregistré de
+l'environnement. Préparer tous les manifestes et fichiers avant de changer
+cette ligne. Les instances dépourvues de la version active refusent l'émission.
+L'application ne dispose que de la lecture des associations et du droit
+d'exécuter la fonction d'association contrôlée. Le verrou de la politique
+est conservé jusqu'à la fin de l'émission.
+
+`CardVerificationService.verify` résout le PAN puis vérifie le code avec
+la version liée à la carte. La résolution doit être activée pour cet appel.
+Fournir des buffers temporaires ASCII pour le PAN et le CVV, ainsi que le
+mois d'expiration. Les buffers sont effacés par le service. Le résultat
+positif contient uniquement l'UUID de la carte. Le binôme doit recontrôler
+l'état métier dans la transaction d'autorisation. La limitation distribuée
+des tentatives, par carte et par appelant, est obligatoire avant le
+raccordement. Les réponses externes doivent éviter de révéler la cause
+précise du refus. Aucune remise sécurisée au titulaire n'est fournie ici.
+
+### Remise au titulaire — activation en attente
+
+- `POST /api/cards/{id}/sensitive-details/requests` crée une demande et
+  retourne `201` avec `requestId` et `expiresAt` en UTC.
+- `POST /api/cards/{id}/sensitive-details/requests/{requestId}/consume`
+  reçoit uniquement `password` et retourne `200` avec `pan`,
+  `expirationDate` et `cvv`. Le numéro de téléphone vient du profil authentifié.
+  Les deux réponses utilisent `Cache-Control: no-store` et le frontend efface
+  l'affichage après 30 secondes.
+- Réponses : `401` pour un Bearer invalide, `403` pour un rôle ou une
+  réauthentification refusés, `404` uniforme pour carte inconnue ou hors
+  périmètre, `409` pour une demande inutilisable ou une carte inéligible,
+  `429` pour la limite d'essais et `503` si une dépendance est indisponible.
+- Le verrou de la source doit précéder la relecture de la carte. La consommation
+  et l'audit doivent être atomiques. Si la réponse est perdue après le commit,
+  le client doit ouvrir une autre demande. Aucun rejeu de la réponse sensible.
+
+Le client d'intégration peut confirmer un nouveau login du même CLIENT actif
+via User Service. Il exige HTTPS par défaut. L'exception
+`issuer.card.reveal.allow-isolated-http` est réservée aux essais de développement
+isolés et vaut `false` par défaut. Les routes et leur publication Swagger
+sont conditionnées par `issuer.card.reveal.enabled`, désactivé par défaut.
+L’activation exige PostgreSQL, la configuration cryptographique vérifiée,
+la validation du socle et un test réel avec User Service. Les métadonnées des
+demandes et des tentatives restent en base. Une politique de rétention doit
+être convenue avant un déploiement partagé.
+Le fournisseur HMAC logiciel est réservé aux données fictives CARTATI.
+
+### Émission prépayée
+
+`POST /api/cards/prepaid` est réservé à AGENT et partage l'activation
+du module cryptographique avec l'émission classique. L'en-tête
+`Idempotency-Key` est obligatoire. Le corps contient `clientId` (UUID
+canonique) et `identificationLevel` (ANONYMOUS ou VERIFIED, contrôlé côté
+serveur). Réponse 201 avec PAN masqué et niveau historique. Le compte
+classique et la référence opaque sont omis.
+
+La demande canonique contient uniquement l'UUID du titulaire et le niveau
+déclaré, dans le périmètre agent/opération/clé. La réponse mémorisée est
+la projection masquée du contrat, sans version de clé ni identifiant
+interne de provision. V31 ajoute l'unicité PostgreSQL des prépayées non
+clôturées par titulaire et contrôle que la provision appartient à ce
+titulaire. Un doublon renvoie `409 PREPAID_CARD_ALREADY_EXISTS`. Une
+incohérence de niveau renvoie `400 INVALID_REQUEST` et un rejet d'identité
+renvoie `409 IDENTITY_REJECTED`.
+
+`POST /api/cards/{id}/recharges` permet à un AGENT de verser des espèces
+simulées. L'API exige une clé d'idempotence unique dans la requête, un
+`operationId`, un montant entier positif en centimes et MAD. Le résultat
+201 contient `fundingSourceId` et le mouvement RECHARGE/CREDIT.
+Le périmètre de la clé est agent + recharge + provision. La demande
+canonique contient montant, devise et `operationId`. Le journal de
+recharge V32 est unique par provision et `operationId`. Le snapshot
+contient seulement la date historique UTC. Une nouvelle clé peut être
+associée au même succès uniquement pour le même agent et le même contenu.
+V33 réserve la table à la lecture et à l'insertion pour l'application.
+
+Pour l'autorisation, l'opposition et la clôture, préserver l'ordre de
+verrouillage : identifier la source sans charger d'entité, verrouiller sa
+racine sous READ COMMITTED, puis lire l'état mutable de la carte. Le crédit,
+la recharge, RECHARGE/CREDIT, l'audit et l'idempotence valident ensemble.
+La recharge utilise le solde comptable et ne consomme pas les plafonds de
+paiement. Le contrôle du statut ou de l'identité du titulaire à la
+recharge nécessiterait une règle métier distincte. La clôture par AGENT devra
+contrôler les opérations en attente et les réservations, restituer le
+solde avec une écriture dédiée puis clôturer carte et provision en
+conservant leur historique. L'évolution de niveau passe par clôture et
+réémission. Le binôme doit distinguer le plafond de la provision des
+limites de consommation et de leurs compteurs monétiques.
 Inscrire par requête paramétrée `INSERT INTO public.pan_key_bindings
 (key_id, environment, key_usage, control_value) VALUES (?, ?, ?, ?)`.
 La politique V24 est mise à jour séparément par son propriétaire selon
@@ -374,14 +535,45 @@ associations hors des sauvegardes PostgreSQL restaurables.
 
 Le fichier `compose.pan-local.yml` est un overlay opt-in destiné à une
 base isolée déjà provisionnée. Le Compose standard garde l'attribution
-et la résolution désactivées. L'overlay monte les fichiers en lecture
-seule et prend l'ancre publique de la configuration de confiance.
+et la résolution désactivées. L'overlay utilise un volume Docker externe
+nommé `cartati-pan-cvv-dev` par défaut. `PAN_LOCAL_KEY_VOLUME` permet de
+choisir un autre nom. Créer et remplir ce volume explicitement après
+validation. Issuer Core le monte en lecture seule, sans copie automatique
+depuis l'image. L'ancre publique vient de la configuration de confiance.
 Le Compose standard nomme le conteneur Issuer Core et publie un port fixe.
 Pour plusieurs conteneurs locaux, définir des noms et ports distincts
 dans un déploiement isolé qui partage la même base et les mêmes artefacts
 de confiance. Les tests multi-instances utilisent deux contextes et
 deux pools indépendants sur un PostgreSQL commun.
 `PAN_LOCAL_RESOLUTION_ENABLED` active explicitement le bean interne.
+
+#### Redémarrage Docker sécurisé de l'Issuer Core
+
+Avant le provisionnement initial, vérifier avec un fichier factice que
+le montage expose des permissions Linux privées au processus Java.
+Le montage en lecture seule ne retire pas les permissions de groupe
+ou d'autres utilisateurs. Un fichier vu en `0777` est refusé par le
+chargeur. Préparer le volume dans un conteneur d'administration isolé,
+avec un répertoire `0700`, des fichiers de clés `0400` (ou `0600`)
+et le propriétaire UID/GID effectivement utilisé par Java.
+Refaire le contrôle si l'image ou l'utilisateur d'exécution change.
+Garder la clé privée Ed25519 dans un répertoire de signature distinct,
+hors dépôt, avec une ACL réservée à l'opérateur. Ne monter ni ce
+répertoire ni la clé privée dans Issuer Core.
+
+Une fois les associations et politiques provisionnées, garder l'émission
+fermée au démarrage. Renseigner les paramètres `PAN_LOCAL_*` via la
+configuration d'exploitation, puis recréer uniquement Issuer Core avec
+`docker compose -f docker-compose.yml -f compose.pan-local.yml up -d --no-deps issuer-core-service`.
+Utiliser une image déjà validée pour la version V44. Vérifier que le montage
+est en lecture seule, que le service est UP et que les trois routes
+d'émission figurent dans Swagger. La signature est vérifiée au démarrage.
+La vérification du matériel opérationnel doit aussi être confirmée sans
+émettre de carte lorsque les données de test doivent rester vierges.
+Ouvrir l'émission uniquement après ces contrôles via la fonction
+`pan_set_issuance` avec le rôle autorisé. La remise sensible et la
+publication JWE restent désactivées.
+
 Une signature, un format, un environnement ou une génération invalide
 empêche le démarrage de ce profil. Une clé absente ou divergente bloque
 l'opération au premier usage, avant réservation de nonce ou recherche
@@ -439,3 +631,118 @@ clôture, la recharge contre paiement, l'usage unique concurrent,
 l'opposition contre autorisation, le rollback des écritures et
 l'absence de secrets lors d'une erreur JWE ou SQL. Utiliser PostgreSQL
 isolé pour les courses, avec des références et des clés fictives.
+
+## Émission et autorisation des cartes virtuelles
+
+`POST /api/cards/virtual` exige un CLIENT actif et vérifié et un compte
+MAD actif dont il est titulaire. Swagger décrit `accountId`, `maxAmount`
+en centimes, `singleUse`, `expiresAt` et l'option `allowedMerchantId`.
+La demande canonique reprend uniquement ces champs. La réponse mémorisée
+contient la projection masquée, dont la date civile et l'instant
+d'expiration d'origine. Les instants sont restitués en UTC à la précision
+de PostgreSQL. Un rejeu ne rallonge pas la fenêtre. La création ne
+réserve aucun fonds et n'enregistre aucun mouvement.
+
+Sous le verrou racine de FundingSource, l'autorisation devra contrôler
+le statut du compte et de la carte, `expiresAt`, `singleUse`, le
+commerçant autorisé, le budget restant, les plafonds journaliers et
+mensuels et le solde disponible courant. Plusieurs cartes d'un même
+compte peuvent avoir des budgets qui se recouvrent. Le budget constitue
+une borne d'utilisation propre à la carte. Les fonds restent communs
+au compte. Restent à arbitrer le moment de consommation d'un usage
+unique, la transition USED, les courses entre autorisations et l'effet
+d'une annulation, d'une capture ou d'un remboursement sur le budget.
+
+La clôture et l'émission prennent le même verrou racine. Le contrôle
+des cartes liées refuse la clôture si une CLASSIC ou une VIRTUAL reste
+utilisable. Pour la VIRTUAL, la fin de cette fenêtre
+est l'instant `expiresAt`. Le contrôle des opérations en attente
+reste nécessaire avant d'exposer la clôture.
+
+## Consultation des cartes
+
+`GET /api/cards/me`, `GET /api/cards?clientId=…`, `GET /api/cards/{id}`
+et `GET /api/cards/{id}/prepaid-balance` servent les métadonnées masquées
+ou la provision. Les lectures restent disponibles indépendamment du
+module cryptographique. Elles ne lisent ni protection PAN, ni version
+CVV, ni empreinte. Pour la carte virtuelle, le statut est celui persisté
+et `expiresAt` reste l'échéance effective. Le contrôle d'expiration
+appartient à l'autorisation.
+
+**Plafonds en attente.** `GET /api/cards/{id}/limits` exige
+`dailyLimit`, `monthlyLimit`, `dailyUsed` et `monthlyUsed`.
+CardLimitPolicy fournit les deux limites fixes. Le binôme doit fournir
+une lecture cohérente de l'usage réel par carte dans les fenêtres
+journalière et mensuelle convenues, et préciser le traitement des
+réservations, captures et annulations. Les compteurs seront exposés
+en centimes avec les limites de la politique attribuée.
+
+**Historique en attente.** `GET /api/cards/{id}/operations` exige une
+`OperationPage`. Le contrat prévoit `page` à partir de zéro et
+`size` de 1 à 100, 20 par défaut. Le binôme doit fournir une
+association durable entre la carte et la transaction monétique,
+ainsi qu'une référence fiable entre la transaction et les écritures
+de capture et de remboursement. Les recharges sont attribuables à
+la carte prépayée par sa provision unique. L'historique à exposer
+devra agréger ces sources avec un tri stable et une pagination globale,
+en préservant le `transactionId` de A.
+
+## Opposition définitive
+
+`POST /api/cards/{id}/block` exige désormais le corps JSON
+`{"reason":"LOST"}` et une occurrence d'`Idempotency-Key`. Les cinq
+codes de motif sont documentés dans le contrat interne. Le frontend et
+`Template-contract` doivent être synchronisés avant de déployer ce
+changement. La portée de l'idempotence est acteur + opposition + carte
++ clé. Le motif est la donnée canonique, le résultat rejoué est la
+projection masquée historique. Aucun PAN, CVV ou secret ne figure
+dans la trace V36. V37 limite la mise à jour applicative aux colonnes
+de statut et de version, avec une seule transition applicative autorisée
+à ce stade, ACTIVE → BLOCKED. L'ajout de la transition USED par le moteur
+monétique nécessitera une adaptation explicite de cette règle SQL qui
+préserve l'irréversibilité de l'opposition.
+
+L'autorisation doit acquérir le même verrou racine de FundingSource,
+relire l'état de la carte et refuser une nouvelle opération si elle
+est BLOCKED. La recharge applique déjà ce contrôle. L'opposition ne
+libère pas les réservations existantes. L'arbitrage d'une autorisation
+en attente, les captures ultérieures et les remboursements éligibles
+doivent être coordonnés avec le binôme. Pour la clôture du compte,
+les cartes opposées ne bloquent plus le contrôle des cartes liées.
+Le contrôle des opérations en attente et les autres préconditions
+de clôture continuent de s'appliquer.
+
+## Clôture CLASSIC et VIRTUAL
+
+`POST /api/cards/{id}/closure` utilise le rôle AGENT, le motif contrôlé
+`CUSTOMER_REQUEST` ou `BANK_INITIATIVE`, et une clé d'idempotence par
+agent, carte et opération. Le succès historique contient uniquement le
+reçu masqué, avec `returnedAmount: 0`, MAD et sans `operationId`.
+La demande canonique est le motif. Le compte et ses réservations
+ne sont pas modifiés.
+
+Le binôme doit fournir `CardPendingOperationCheck` par `cardId`, sous
+le verrou racine de la source. Le résultat CLEAR doit reposer sur des
+transactions attribuées à la carte et une définition validée des états
+non finalisés. Les écritures concurrentes d'autorisation et de
+finalisation doivent respecter ce verrou. L'absence de cet adaptateur
+en production entraîne actuellement un 503 pour une nouvelle clôture.
+Pour PREPAID, la même route clôture aussi la provision ACTIVE sans
+réservation. Une provision BLOCKED est refusée. La restitution simulée
+positive est journalisée en CLOSURE/DEBIT, avec le UUID de la carte
+comme operationId stable et sans référence interbancaire. Le montant
+historique en centimes et cet identifiant figurent dans le reçu. À zéro,
+le reçu omet l'identifiant et aucun mouvement n'est créé. Aucun
+remboursement tardif ne doit créditer ou rouvrir la provision clôturée.
+Le traitement de ces cas, la destination des fonds et le rapprochement
+des écritures restent à valider avec le binôme et les équipes concernées.
+V38 conserve la trace et étend l'audit. V39 autorise la transition
+vers CLOSED et conserve la protection contre la réactivation après
+opposition ou clôture. V40 ajoute CLOSURE au journal et V41 étend la
+transition aux prépayées et protège la provision clôturée. V42 vérifie
+en fin de transaction l'équivalence entre carte prépayée CLOSED,
+provision CLOSED et présence de la trace. Le contrôle lit la trace
+avec les droits de son propriétaire, sans droit de lecture supplémentaire
+pour le rôle applicatif. Une anomalie historique fait échouer la migration.
+Synchroniser le contrat de cette seule route
+avec le frontend et Template-contract avant intégration.

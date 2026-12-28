@@ -269,7 +269,12 @@ et le Compose de développement l'active explicitement pour Issuer Core.
 Le PUT exige un Bearer AGENT, l'UUID d'un CLIENT, un statut `VERIFIED` ou
 `REJECTED` et une occurrence d'`Idempotency-Key` de 16 à 128 caractères.
 Seuls les succès sont mémorisés pour rejeu.
-La clôture reste hors exposition. Le dépôt attend un montant entier en
+La clôture du compte reste hors exposition. La route de clôture des
+cartes requiert un AGENT et un contrôle monétique par carte. Pour PREPAID,
+elle restitue le solde de la provision active sans réservations et
+journalise un débit CLOSURE si le montant est positif.
+Sans adaptateur de contrôle, une nouvelle clôture retourne 503.
+Le dépôt attend un montant entier en
 centimes, la devise MAD, un `operationId` et une `Idempotency-Key`.
 Les PATCH exigent un motif
 contrôlé et une clé d'idempotence. Un rejeu valide conserve le résultat
@@ -305,9 +310,12 @@ non authentifiées relèvent des journaux de sécurité.
 Le rôle applicatif dispose de `SELECT` et `INSERT` sur `audit_events`. Les
 projections pour ADMIN exposent uniquement les champs d'audit, sans jointure
 vers les soldes. L'ordre est décroissant par date puis UUID, avec au plus
-100 résultats par appel et une borne temporelle haute exclusive. Avant
-l'exposition d'une consultation HTTP, prévoir un événement `AUDIT_ACCESS` qui
-trace l'accès sans traiter le contenu consulté ni déclencher sa propre lecture.
+100 résultats par appel et une borne temporelle haute exclusive.
+`GET /api/audit/events` et `GET /api/audit/events/{id}` sont réservés à ADMIN.
+La liste renvoie 25 éléments par défaut et expose `hasMore`. Les deux réponses
+utilisent `Cache-Control: no-store`. Les accès sont tracés dans le logger
+`security.audit-access` sans recopier les événements ni les filtres.
+Voir le [dossier de transmission](docs/transmission-personne-1.md).
 
 Le `transactionId` est une référence de corrélation interne de confiance,
 fournie à l'audit uniquement après validation du flux métier. Sa valeur est
