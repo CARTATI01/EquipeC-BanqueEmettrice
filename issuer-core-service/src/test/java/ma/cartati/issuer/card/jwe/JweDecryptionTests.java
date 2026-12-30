@@ -41,10 +41,12 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 @ExtendWith(OutputCaptureExtension.class)
 class JweDecryptionTests {
     private static final Instant NOW = Instant.parse("2030-01-01T10:00:00Z");
-    private static final String ACTIVE = "simulation-2030-02";
-    private static final String OLD = "simulation-2030-01";
-    private static final String PAN = "4111111111111111";
-    private static final String CARD_JSON = "{\"pan\":\"" + PAN + "\",\"cvv\":\"007\",\"expiration\":\"2031-12\"}";
+    private static final String ACTIVE = "a0000000-0000-4000-8000-000000000002";
+    private static final String OLD = "a0000000-0000-4000-8000-000000000001";
+    private static final String PAN_BODY = "950400010000000";
+    private static final String PAN = PAN_BODY + ma.cartati.issuer.card.service.PanLuhn.checkDigit(PAN_BODY);
+    private static final String CARD_JSON = "{\"pan\":\"" + PAN
+            + "\",\"cvv\":\"007\",\"expiryMonth\":12,\"expiryYear\":2031}";
     private static KeyPair current;
     private static KeyPair previous;
 
@@ -73,10 +75,11 @@ class JweDecryptionTests {
         });
         var service = service(provider(clock(NOW)), verifier);
         var envelope = encrypt(current, ACTIVE, JWEAlgorithm.RSA_OAEP_256, EncryptionMethod.A256GCM, CARD_JSON);
-        assertThat(service.verifyCard(envelope, ACTIVE, "411111", "1111")).contains(card);
+        assertThat(service.verifyCard(envelope, ACTIVE, "95040001", PAN.substring(12))).contains(card);
         assertThat(observed.get()[0]).containsOnly((byte) 0);
         assertThat(observed.get()[1]).containsOnly((byte) 0);
-        assertRejected(() -> service.verifyCard(envelope, ACTIVE, "411111", "0000"));
+        assertRejected(() -> service.verifyCard(envelope, ACTIVE, "95040001", "9999"));
+        assertRejected(() -> service.verifyCard(envelope, ACTIVE, "950400", PAN.substring(12)));
     }
 
     @Test
@@ -87,13 +90,36 @@ class JweDecryptionTests {
         var altered = valid.substring(0, tagStart) + (valid.charAt(tagStart) == 'A' ? 'B' : 'A')
                 + valid.substring(tagStart + 1);
         var wrong = encrypt(previous, ACTIVE, JWEAlgorithm.RSA_OAEP_256, EncryptionMethod.A256GCM, CARD_JSON);
-        var unknown = encrypt(current, "unknown", JWEAlgorithm.RSA_OAEP_256, EncryptionMethod.A256GCM, CARD_JSON);
+        var unknownKid = "a0000000-0000-4000-8000-000000000003";
+        var unknown = encrypt(current, unknownKid, JWEAlgorithm.RSA_OAEP_256, EncryptionMethod.A256GCM, CARD_JSON);
         assertRejected(() -> service.decrypt(altered, ACTIVE));
         assertRejected(() -> service.decrypt(wrong, ACTIVE));
-        assertRejected(() -> service.decrypt(unknown, "unknown"));
+        assertRejected(() -> service.decrypt(unknown, unknownKid));
+        var nonUuid = encrypt(current, "unknown", JWEAlgorithm.RSA_OAEP_256, EncryptionMethod.A256GCM, CARD_JSON);
+        assertRejected(() -> service.decrypt(nonUuid, "unknown"));
         assertRejected(() -> service.decrypt(valid, OLD));
         assertRejected(() -> service.decrypt("{\"ciphertext\":\"fictional\"}", ACTIVE));
         assertThat(output.getAll()).doesNotContain(PAN, CARD_JSON, valid, wrong, altered);
+    }
+
+    @Test
+    void enforcesTheV150ExpiryTypesAndBounds() {
+        var decoder = new DraftJweCardPayloadDecoder();
+        try (var card = decoder.decode(CARD_JSON.getBytes(StandardCharsets.UTF_8))) {
+            assertThat(card.expiration()).isEqualTo(YearMonth.of(2031, 12));
+        }
+        for (String month : new String[]{"0", "13", "\"12\"", "12.0", "null"}) {
+            assertRejected(() -> decoder.decode(CARD_JSON.replace("\"expiryMonth\":12",
+                    "\"expiryMonth\":" + month).getBytes(StandardCharsets.UTF_8)));
+        }
+        for (String year : new String[]{"31", "10000", "\"2031\"", "2031.0", "null", "2147483648"}) {
+            assertRejected(() -> decoder.decode(CARD_JSON.replace("\"expiryYear\":2031",
+                    "\"expiryYear\":" + year).getBytes(StandardCharsets.UTF_8)));
+        }
+        assertRejected(() -> decoder.decode(CARD_JSON.replace(",\"expiryYear\":2031", "").getBytes(StandardCharsets.UTF_8)));
+        assertRejected(() -> decoder.decode(CARD_JSON.getBytes(StandardCharsets.UTF_16)));
+        assertRejected(() -> decoder.decode(CARD_JSON.replace("\"expiryYear\":2031",
+                "\"expiration\":\"2031-12\"").getBytes(StandardCharsets.UTF_8)));
     }
 
     @Test
@@ -152,6 +178,8 @@ class JweDecryptionTests {
         Files.write(key, current.getPrivate().getEncoded());
         var runner = new org.springframework.boot.test.context.runner.ApplicationContextRunner()
                 .withUserConfiguration(JweConfiguration.class, CardEncryptionKeyController.class)
+                .withBean(ma.cartati.issuer.card.config.CardPanProperties.class,
+                        () -> new ma.cartati.issuer.card.config.CardPanProperties("95040001"))
                 .withBean("bankAccountClock", Clock.class, () -> clock(NOW));
         runner.run(context -> {
             assertThat(context).doesNotHaveBean(JweDecryptionService.class);
@@ -184,7 +212,7 @@ class JweDecryptionTests {
     private static JweDecryptionService service(JweKeyProvider provider, CardVerificationService verifier) {
         var beans = new StaticListableBeanFactory(Map.of("decoder", new DraftJweCardPayloadDecoder(), "verifier", verifier));
         return new JweDecryptionService(provider, beans.getBeanProvider(JweCardPayloadDecoder.class),
-                beans.getBeanProvider(CardVerificationService.class));
+                beans.getBeanProvider(CardVerificationService.class), "95040001");
     }
 
     private static String encrypt(KeyPair pair, String kid, JWEAlgorithm algorithm, EncryptionMethod enc, String body)
