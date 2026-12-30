@@ -76,11 +76,14 @@ vérification à `CardVerificationService` et `PanCardResolver`. Elle rend
 seulement l'UUID de carte si la vérification réussit. La validité métier du
 paiement et la protection anti-rejeu relèvent du moteur.
 
-Le décodeur d'essai accepte trois chaînes JSON, `pan`, `cvv` et
-`expiration` au format `YYYY-MM`. Il est isolé derrière le décodeur de
-payload et activable via `issuer.card.jwe.draft-payload-enabled`. Ce format
-reste à confirmer avec A et B. Les enveloppes invalides donnent un refus
+Le décodeur d'interopérabilité A v1.5.0 attend un JSON UTF-8 avec `pan` et `cvv` comme
+chaînes, `expiryMonth` comme entier de 1 à 12, et `expiryYear` comme
+entier de 1000 à 9999. Le type numérique de l'année reste à confirmer
+avec A. Le décodeur demeure activable via
+`issuer.card.jwe.draft-payload-enabled`. Les enveloppes invalides donnent un refus
 générique. L'adaptateur efface les buffers qu'il maîtrise après traitement.
+Le BIN relayé doit correspondre aux huit chiffres du BIN configuré chez C
+et au préfixe du PAN déchiffré.
 La journalisation des corps HTTP, requêtes, erreurs et traces sur ce parcours
 doit être exclue jusque dans le socle.
 
@@ -96,12 +99,20 @@ provisionnement approuvés avec le socle.
 
 Pour une rotation, distribuer d'abord le nouveau jeu sur toutes les
 instances, puis basculer le kid publié. Conserver l'ancien kid et sa clé
-pour le déchiffrement jusqu'à `decrypt-until`, puis les retirer. Les
+pour le déchiffrement jusqu'à `decrypt-until`, puis les retirer. Utiliser
+le même UUID canonique en minuscules pour le `keyId` publié, le `kid`
+du JWK et de l'en-tête JWE, et `encryptionKeyId`. Les
 changements de configuration nécessitent un redémarrage. Les kids sont
 attribués une seule fois. Le contrôle des réattributions entre déploiements,
 le délai de recouvrement et la révocation d'urgence restent des procédures
 à valider. Le cache consommateur proposé est de cinq minutes au plus, borné
 par `expiresAt`.
+
+Proposition de rotation à valider. Pour une activation à l'instant UTC
+`T`, renseigner `expires-at` avec `T + 30 jours` et `decrypt-until` avec
+`expires-at + 24 heures`. Publier la prochaine clé à la bascule. Les deux
+échéances restent explicites et aucun délai de rotation automatique n'est
+appliqué par le service.
 
 Le contrôleur préparé pour `GET /api/card-encryption-keys/current`
 est désactivé par défaut via `issuer.card.jwe.publication-enabled` et

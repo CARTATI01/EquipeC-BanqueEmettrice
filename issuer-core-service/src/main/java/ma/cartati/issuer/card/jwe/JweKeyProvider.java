@@ -20,7 +20,7 @@ import java.util.regex.Pattern;
 /** Loads a fixed key ring at startup. Rotation is a deployment operation. */
 public final class JweKeyProvider {
     private static final int MAX_KEY_BYTES = 16 * 1024;
-    private static final Pattern KID = Pattern.compile("[A-Za-z0-9._-]{1,128}");
+    private static final Pattern KID = Pattern.compile("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}");
 
     private final Map<String, Entry> keys;
     private final String activeKid;

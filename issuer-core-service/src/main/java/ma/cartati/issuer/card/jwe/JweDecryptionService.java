@@ -35,12 +35,14 @@ public final class JweDecryptionService {
     private final JweKeyProvider keys;
     private final ObjectProvider<JweCardPayloadDecoder> decoder;
     private final ObjectProvider<CardVerificationService> verifier;
+    private final String issuerBin;
 
     JweDecryptionService(JweKeyProvider keys, ObjectProvider<JweCardPayloadDecoder> decoder,
-            ObjectProvider<CardVerificationService> verifier) {
+            ObjectProvider<CardVerificationService> verifier, String issuerBin) {
         this.keys = keys;
         this.decoder = decoder;
         this.verifier = verifier;
+        this.issuerBin = issuerBin;
     }
 
     public Optional<UUID> verifyCard(String compact, String encryptionKeyId, String bin, String last4) {
@@ -51,7 +53,7 @@ public final class JweDecryptionService {
         }
         byte[] payload = decrypt(compact, encryptionKeyId);
         try (var card = payloadDecoder.decode(payload)) {
-            if (bin == null || !bin.matches("[0-9]{6,8}") || last4 == null || !last4.matches("[0-9]{4}")
+            if (!issuerBin.equals(bin) || last4 == null || !last4.matches("[0-9]{4}")
                     || !matches(card.pan(), 0, bin) || !matches(card.pan(), 12, last4)) {
                 throw new JweRejectedException();
             }
