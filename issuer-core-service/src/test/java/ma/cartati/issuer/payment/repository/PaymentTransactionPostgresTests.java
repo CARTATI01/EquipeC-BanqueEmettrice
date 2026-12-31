@@ -1155,6 +1155,82 @@ class PaymentTransactionPostgresTests {
     }
 
     @Test
+    void simultaneousPrepaidPurchasesCannotSpendTheSameProvision() throws Exception {
+        var sourceId = prepaid("250.00").getFundingSourceId();
+        var results = compete(
+                () -> authorize("prepaid-left", PaymentChannel.TERMINAL, 20000, "prepaid-left-key"),
+                () -> authorize("prepaid-right", PaymentChannel.TERMINAL, 20000, "prepaid-right-key"));
+        assertThat(results).extracting(DecisionResponse::status)
+                .containsExactlyInAnyOrder(PaymentStatus.AUTORISEE, PaymentStatus.REFUSEE);
+        var refused = results.stream().filter(r -> r.status() == PaymentStatus.REFUSEE).findFirst().orElseThrow();
+        assertThat(refused.reason()).isEqualTo(PaymentDecisionReason.INSUFFICIENT_FUNDS);
+        assertThat(reservations.findByPaymentTransactionId(
+                payments.findByTransactionId(refused.transactionId()).orElseThrow().getId())).isEmpty();
+        assertSourceBalances(sourceId, "250", "200", "50");
+        var accepted = results.stream().filter(r -> r.status() == PaymentStatus.AUTORISEE).findFirst().orElseThrow();
+        assertThat(reverse(accepted.transactionId(), "prepaid-release-key").status()).isEqualTo(PaymentStatus.ANNULEE);
+        assertSourceBalances(sourceId, "250", "0", "250");
+    }
+
+    @Test
+    void distinctCaptureAndReversalOnSameSourcePreserveBothEffects() throws Exception {
+        var account = fundedCard();
+        authorize("shared-debit", PaymentChannel.TERMINAL);
+        authorize("shared-release", PaymentChannel.TERMINAL, 30000, "shared-release-key");
+        assertSourceBalances(account, "1000", "900", "100");
+        var results = compete(() -> capture("shared-debit"),
+                () -> reverse("shared-release", "shared-reversal-key"));
+        assertThat(results).extracting(DecisionResponse::status)
+                .containsExactly(PaymentStatus.CAPTUREE, PaymentStatus.ANNULEE);
+        assertSourceBalances(account, "400", "0", "400");
+        assertThat(jdbc.queryForList("SELECT transaction_id FROM ledger_entries WHERE funding_source_id=?",
+                String.class, account)).containsExactly("shared-debit");
+        var payment = payments.findByTransactionId("shared-debit").orElseThrow();
+        var calendar = new PaymentBusinessCalendar("UTC", "00:00");
+        for (var period : LimitPeriod.values()) {
+            var start = calendar.window(period, NOW).start();
+            var usage = usages.findByCardIdAndPeriodTypeAndPeriodStart(payment.getCardId(), period, start).orElseThrow();
+            assertThat(usage.getReservedAmount()).isZero();
+            assertThat(usage.getCapturedAmount()).isEqualByComparingTo("600");
+        }
+    }
+
+    @Test
+    void failedCaptureRollsBackWithoutLosingConcurrentReservation() throws Exception {
+        var account = fundedCard();
+        String id = "failed-debit";
+        authorize(id, PaymentChannel.TERMINAL);
+        var calendar = new PaymentBusinessCalendar("UTC", "00:00");
+        var results = compete(() -> {
+            // Fail after the debit has been flushed, while updating the daily limit.
+            assertThatThrownBy(() -> captures.capture(id, new CaptureRequest("capture-" + id, 60000, "MAD"),
+                    "test-switch", "capture-key-" + id,
+                    (period, time) -> calendar.window(period, time.minusSeconds(86400))))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("Missing reserved limit usage");
+            return DecisionResponse.from(payments.findByTransactionId(id).orElseThrow());
+        }, () -> authorize("cfl82-parallel-hold", PaymentChannel.TERMINAL, 40000, "cfl82-parallel-hold-key"));
+        assertThat(results).extracting(DecisionResponse::status)
+                .containsExactly(PaymentStatus.AUTORISEE, PaymentStatus.AUTORISEE);
+        assertSourceBalances(account, "1000", "1000", "0");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ledger_entries WHERE funding_source_id=?",
+                Long.class, account)).isZero();
+        assertThat(capture(id).status()).isEqualTo(PaymentStatus.CAPTUREE);
+        assertSourceBalances(account, "400", "400", "0");
+    }
+
+    private void assertSourceBalances(UUID sourceId, String booked, String reserved, String available) {
+        var source = sources.findById(sourceId).orElseThrow();
+        assertThat(source.getBookedBalance()).isEqualByComparingTo(booked);
+        assertThat(source.getReservedAmount()).isEqualByComparingTo(reserved);
+        assertThat(source.getAvailableBalance()).isEqualByComparingTo(available);
+        var active = jdbc.queryForObject("""
+                SELECT COALESCE(SUM(amount), 0) FROM fund_reservations
+                WHERE funding_source_id=? AND status='ACTIVE'
+                """, BigDecimal.class, sourceId);
+        assertThat(source.getReservedAmount()).isEqualByComparingTo(active);
+    }
+
+    @Test
     void parallelAuthorizationsCannotOverspend() throws Exception {
         UUID account = fundedCard();
         var decisions = concurrent("first-buy", "second-buy");
@@ -1189,15 +1265,21 @@ class PaymentTransactionPostgresTests {
     }
 
     private java.util.List<DecisionResponse> concurrent(String first, String second, String secondKey) throws Exception {
+        return compete(() -> authorize(first, PaymentChannel.TERMINAL),
+                () -> authorize(second, PaymentChannel.TERMINAL, 60000, secondKey));
+    }
+
+    private java.util.List<DecisionResponse> compete(java.util.concurrent.Callable<DecisionResponse> first,
+                                                     java.util.concurrent.Callable<DecisionResponse> second) throws Exception {
         var barrier = new CyclicBarrier(2);
         try (var pool = Executors.newFixedThreadPool(2)) {
             var left = pool.submit(() -> {
                 barrier.await(10, TimeUnit.SECONDS);
-                return authorize(first, PaymentChannel.TERMINAL);
+                return first.call();
             });
             var right = pool.submit(() -> {
                 barrier.await(10, TimeUnit.SECONDS);
-                return authorize(second, PaymentChannel.TERMINAL, 60000, secondKey);
+                return second.call();
             });
             return java.util.List.of(left.get(30, TimeUnit.SECONDS), right.get(30, TimeUnit.SECONDS));
         }
