@@ -90,12 +90,17 @@ class PaymentTransactionPostgresTests {
     }
 
     static class TestDelivery implements OtpDeliveryService {
+        private OtpDeliveryService smtp;
         private char[] current;
         private int sent;
         private boolean fail;
 
         @Override
         public void send(UUID holderId, UUID paymentId, char[] code, Instant expiresAt) {
+            if (smtp != null) {
+                smtp.send(holderId, paymentId, code, expiresAt);
+                return;
+            }
             if (fail) {
                 throw new IllegalStateException("Simulated delivery failure");
             }
@@ -600,6 +605,52 @@ class PaymentTransactionPostgresTests {
     }
 
     @Test
+    @EnabledIfSystemProperty(named = "cfl77.mailpit.tests", matches = "true")
+    void confirmOnlinePaymentFromMailpitOnce() throws Exception {
+        UUID account = fundedCard();
+        var controller = new PaymentAuthorizationController(authorizations,
+                Optional.of(new PaymentBusinessCalendar("UTC", "00:00")));
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller)
+                .setControllerAdvice(new ma.cartati.issuer.exception.IssuerExceptionHandler()).build();
+        var principal = org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated(
+                new PaymentAuthorizationController.SwitchPrincipal("test-switch"), null, java.util.List.of());
+        var request = org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/authorizations")
+                .principal(principal).contentType("application/json")
+                .header("Idempotency-Key", "mailpit-authorization-1").header("X-Correlation-ID", "mailpit-test")
+                .content("""
+                        {"transactionId":"mailpit-online","amount":50001,"currency":"MAD","merchantId":"shop",
+                         "channel":"ONLINE","bin":"12345678","last4":"1234","encryptedCardData":"test-envelope",
+                         "encryptionKeyId":"test-key"}
+                        """);
+        try (var inbox = new ma.cartati.issuer.payment.service.MailpitFixture()) {
+            inbox.start();
+            delivery.smtp = inbox.sender();
+            for (int i = 0; i < 2; i++) {
+                var pending = mvc.perform(request).andReturn().getResponse();
+                assertThat(pending.getStatus()).isEqualTo(200);
+                assertThat(pending.getContentAsString()).contains("EN_ATTENTE", "OTP_REQUIRED");
+                assertThat(available(account)).isEqualByComparingTo("1000");
+            }
+            var messages = inbox.messages();
+            assertThat(messages.size()).isEqualTo(1);
+            var code = java.util.regex.Pattern.compile("\\b[0-9]{6}\\b").matcher(inbox.body(messages.path(0)));
+            assertThat(code.find()).isTrue();
+            var confirm = org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                    .post("/api/authorizations/mailpit-online/otp").principal(principal)
+                    .header("Idempotency-Key", "mailpit-confirmation-1").header("X-Correlation-ID", "mailpit-test")
+                    .contentType("application/json").content("{\"otp\":\"" + code.group() + "\"}");
+            for (int i = 0; i < 2; i++) {
+                var approved = mvc.perform(confirm).andReturn().getResponse();
+                assertThat(approved.getStatus()).isEqualTo(200);
+                assertThat(approved.getContentAsString()).contains("AUTORISEE");
+                assertThat(available(account)).isEqualByComparingTo("499.99");
+            }
+        } finally {
+            delivery.smtp = null;
+        }
+    }
+
+    @Test
     void otpRetryDoesNotSendTwiceOrReserveTwice() {
         UUID account = fundedCard();
         int sent = delivery.sent;
@@ -608,7 +659,7 @@ class PaymentTransactionPostgresTests {
         assertThat(delivery.sent).isEqualTo(sent + 1);
         var payment = payments.findByTransactionId("online-confirm").orElseThrow();
         var challenge = challenges.findByPaymentTransactionId(payment.getId()).orElseThrow();
-        assertThat(challenge.getExpiresAt()).isEqualTo(NOW.plusSeconds(300));
+        assertThat(challenge.getExpiresAt()).isEqualTo(NOW.plusSeconds(180));
         assertThat(challenge.getMaxAttempts()).isEqualTo(3);
         var approved = confirm("online-confirm", "success", false);
         assertThat(approved.status()).isEqualTo(PaymentStatus.AUTORISEE);

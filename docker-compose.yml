@@ -1,5 +1,17 @@
 
 services:
+  mailpit:
+    image: axllent/mailpit:v1.27.8
+    ports:
+      - "127.0.0.1:8025:8025"
+    environment:
+      MP_DATABASE: /data/mailpit.db
+      MP_MAX_AGE: 1h
+      MP_DISABLE_VERSION_CHECK: "true"
+      MP_QUIET: "true"
+    tmpfs:
+      - /data
+
 
   # ---------------- DISCOVERY SERVICE ----------------
   discovery-service:
@@ -117,6 +129,7 @@ services:
     environment:
       SERVER_PORT: 8082
       ISSUER_PAYMENT_OTP_KEY: "${ISSUER_PAYMENT_OTP_KEY:-}"
+      ISSUER_PAYMENT_OTP_MAILPIT: "true"
       ISSUER_PAYMENT_OTP_KEY_VERSION: "${ISSUER_PAYMENT_OTP_KEY_VERSION:-v1}"
       JWT_SECRET: "${JWT_SECRET:-}"
       ISSUER_SWITCH_JWT_ENCODING: "${ISSUER_SWITCH_JWT_ENCODING:-UTF-8}"
@@ -137,6 +150,8 @@ services:
       EUREKA_URL: http://discovery-service:8761/eureka/
 
     depends_on:
+      mailpit:
+        condition: service_started
       postgres:
         condition: service_healthy
       discovery-service:

@@ -44,7 +44,7 @@ management:
 issuer:
   payment:
     otp:
-      ttl-seconds: 300
+      ttl-seconds: 180
       max-attempts: 3
       key-version: v1
     calendar:
