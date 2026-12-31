@@ -10,7 +10,7 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 @EnabledIfSystemProperty(named = "cfl77.mailpit.tests", matches = "true")
 class PaymentMailpitTests {
     @Test
-    void deliversToFictitiousHolderWithExpiry() {
+    void deliversToFictitiousHolderWithExpiry() throws jakarta.mail.MessagingException {
         try (var inbox = new MailpitFixture()) {
             inbox.start();
             var delivery = inbox.sender();

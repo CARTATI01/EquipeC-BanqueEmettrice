@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.web.client.RestClient;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
+import org.springframework.mail.javamail.JavaMailSenderImpl;
 
 public final class MailpitFixture extends GenericContainer<MailpitFixture> {
     public MailpitFixture() {
@@ -15,7 +16,14 @@ public final class MailpitFixture extends GenericContainer<MailpitFixture> {
         waitingFor(Wait.forHttp("/api/v1/messages").forPort(8025));
     }
 
-    public OtpDeliveryService sender() {
+    public OtpDeliveryService sender() throws jakarta.mail.MessagingException {
+        // Wait for a complete SMTP handshake before sending the one and only OTP.
+        var probe = new JavaMailSenderImpl();
+        probe.setHost(getHost());
+        probe.setPort(getMappedPort(1025));
+        probe.getJavaMailProperties().setProperty("mail.smtp.connectiontimeout", "10000");
+        probe.getJavaMailProperties().setProperty("mail.smtp.timeout", "10000");
+        probe.testConnection();
         return new EmailOtpDeliveryService(getHost(), getMappedPort(1025));
     }
 

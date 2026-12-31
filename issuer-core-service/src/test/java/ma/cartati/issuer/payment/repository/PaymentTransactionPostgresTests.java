@@ -19,9 +19,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import ma.cartati.issuer.account.entity.BankAccount;
 import ma.cartati.issuer.funding.repository.FundingSourceRepository;
-import ma.cartati.issuer.ledger.entity.LedgerEntry;
-import ma.cartati.issuer.ledger.enums.LedgerDirection;
-import ma.cartati.issuer.ledger.enums.LedgerEntryType;
 import ma.cartati.issuer.limit.repository.LimitUsageRepository;
 import ma.cartati.issuer.card.entity.Card;
 import ma.cartati.issuer.card.entity.PrepaidBalance;
@@ -54,7 +51,8 @@ import ma.cartati.issuer.payment.service.PaymentAuthorizationService;
 import ma.cartati.issuer.payment.entity.PaymentTransaction;
 import ma.cartati.issuer.payment.entity.OtpChallenge;
 import ma.cartati.issuer.payment.entity.Reversal;
-import ma.cartati.issuer.payment.entity.Refund;
+import ma.cartati.issuer.payment.service.PaymentRefundService;
+import ma.cartati.issuer.payment.dto.request.RefundRequest;
 import ma.cartati.issuer.payment.enums.OtpChallengeStatus;
 import ma.cartati.issuer.payment.enums.PaymentChannel;
 import ma.cartati.issuer.payment.enums.PaymentDecisionReason;
@@ -83,7 +81,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 @DataJpaTest(showSql = false)
 @Import({PaymentAuthorizationService.class, PaymentOtpService.class, FundReservationService.class, IdempotencyService.class,
         PaymentCaptureService.class, PaymentReversalService.class, LedgerEntryService.class, LedgerEntryRepository.class,
-        PaymentTransactionPostgresTests.Configuration.class})
+        PaymentRefundService.class, PaymentTransactionPostgresTests.Configuration.class})
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test")
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
@@ -127,6 +125,7 @@ class PaymentTransactionPostgresTests {
     @Autowired private FundReservationService holds;
     @Autowired private PaymentCaptureService captures;
     @Autowired private PaymentReversalService reversalService;
+    @Autowired private PaymentRefundService refundService;
     @Autowired private JweDecryptionService verification;
     @Autowired private CardLimitPolicyRepository policies;
     @Autowired private FundReservationRepository reservations;
@@ -556,20 +555,97 @@ class PaymentTransactionPostgresTests {
                 .isEqualTo(PaymentStatus.AUTORISEE);
     }
 
-    private void recordRefund(UUID account, String id, String refundId, String value, boolean fullyRefunded) {
-        transactions.executeWithoutResult(status -> {
-            var source = sources.findByIdForUpdate(account).orElseThrow();
-            var payment = payments.findByTransactionId(id).orElseThrow();
-            var amount = new BigDecimal(value);
-            source.credit(amount);
-            var credit = new LedgerEntry(account, refundId, id, amount, "MAD",
-                    LedgerDirection.CREDIT, LedgerEntryType.REFUND, payment.getCaptureLedgerEntryId(), NOW);
-            entities.persist(credit);
-            entities.persist(new Refund(payment, credit));
-            if (fullyRefunded) {
-                payment.markFullyRefunded(payment.getAmount());
-            }
-        });
+    private DecisionResponse refund(String id, String refundId, long cents) {
+        return refundService.refund(id, new RefundRequest(refundId, cents, "MAD"), "test-switch",
+                "refund-request-" + refundId);
+    }
+
+    @Test
+    void refundHttpReplaysTheOriginalResponseAndRejectsReusedIdentifiers() throws Exception {
+        var account = fundedCard();
+        String id = "refund-http";
+        authorize(id, PaymentChannel.TERMINAL);
+        capture(id);
+        var controller = new ma.cartati.issuer.payment.controller.PaymentRefundController(refundService);
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller)
+                .setControllerAdvice(new ma.cartati.issuer.exception.IssuerExceptionHandler()).build();
+        var principal = org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated(
+                new PaymentAuthorizationController.SwitchPrincipal("test-switch"), null, java.util.List.of());
+        java.util.function.BiFunction<String, Integer, org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder>
+                request = (key, cents) -> org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .post("/api/transactions/{id}/refunds", id).principal(principal).contentType("application/json")
+                .header("Idempotency-Key", key).header("X-Correlation-ID", "refund-test")
+                .content("""
+                        {"refundId":"refund-http-full","amount":%d,"currency":"MAD"}
+                        """.formatted(cents));
+        // Reusing a key for a different operation type must not replay the capture.
+        String key = "capture-key-" + id;
+        assertThat(mvc.perform(request.apply(key, 0)).andReturn().getResponse().getStatus()).isEqualTo(400);
+        var result = mvc.perform(request.apply(key, 60000)).andReturn().getResponse();
+        assertThat(result.getStatus()).isEqualTo(200);
+        assertThat(result.getContentAsString()).contains("REMBOURSEE", id);
+        assertThat(mvc.perform(request.apply(key, 60000)).andReturn().getResponse().getContentAsString())
+                .isEqualTo(result.getContentAsString());
+        assertThat(mvc.perform(request.apply(key, 59999)).andReturn().getResponse().getStatus()).isEqualTo(409);
+        assertThat(mvc.perform(request.apply("refund-alternate-key", 60000)).andReturn()
+                .getResponse().getStatus()).isEqualTo(409);
+        assertThat(available(account)).isEqualByComparingTo("1000");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ledger_entries WHERE transaction_id=? AND entry_type='REFUND'",
+                Long.class, id)).isEqualTo(1L);
+    }
+
+    @Test
+    void parallelRefundRetriesCreditOnceAndPreserveInitialDecision() throws Exception {
+        UUID account = fundedCard();
+        String id = "refund-retry";
+        authorize(id, PaymentChannel.TERMINAL);
+        capture(id);
+        var barrier = new CyclicBarrier(2);
+        DecisionResponse partial;
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            java.util.concurrent.Callable<DecisionResponse> task = () -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return refund(id, "refund-partial", 15001);
+            };
+            var first = pool.submit(task);
+            var second = pool.submit(task);
+            partial = first.get(30, TimeUnit.SECONDS);
+            assertThat(second.get(30, TimeUnit.SECONDS)).isEqualTo(partial);
+        }
+        assertThat(partial.status()).isEqualTo(PaymentStatus.CAPTUREE);
+        assertThat(available(account)).isEqualByComparingTo("550.01");
+        assertThatThrownBy(() -> refund(id, "refund-partial", 15002))
+                .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+        assertThatThrownBy(() -> refund(id, "refund-over", 45000)).isInstanceOf(PaymentRefundService.Conflict.class);
+        var full = refund(id, "refund-rest", 44999);
+        assertThat(full.status()).isEqualTo(PaymentStatus.REMBOURSEE);
+        assertThat(refund(id, "refund-rest", 44999)).isEqualTo(full);
+        assertThat(refund(id, "refund-partial", 15001)).isEqualTo(partial);
+        assertThat(available(account)).isEqualByComparingTo("1000");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ledger_entries WHERE transaction_id=? AND entry_type='REFUND'",
+                Long.class, id)).isEqualTo(2L);
+    }
+
+    @Test
+    void simultaneousDistinctRefundsCannotExceedCapture() throws Exception {
+        var account = fundedCard();
+        String id = "refund-competing";
+        authorize(id, PaymentChannel.TERMINAL);
+        capture(id);
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var results = java.util.List.of("refund-left", "refund-right").stream().map(refundId -> pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                try {
+                    return refund(id, refundId, 40000).status().name();
+                } catch (PaymentRefundService.Conflict conflict) {
+                    return "CONFLICT";
+                }
+            })).toList();
+            assertThat(java.util.List.of(results.getFirst().get(30, TimeUnit.SECONDS),
+                    results.getLast().get(30, TimeUnit.SECONDS))).containsExactlyInAnyOrder("CAPTUREE", "CONFLICT");
+        }
+        assertThat(available(account)).isEqualByComparingTo("800");
     }
 
     @Test
@@ -580,13 +656,13 @@ class PaymentTransactionPostgresTests {
         capture(id);
         var cardId = payments.findByTransactionId(id).orElseThrow().getCardId();
         assertThat(payments.committedVirtualBudget(cardId)).isEqualByComparingTo("600");
-        recordRefund(account, id, "credit-first", "150", false);
+        assertThat(refund(id, "credit-first", 15000).status()).isEqualTo(PaymentStatus.CAPTUREE);
         assertThat(payments.committedVirtualBudget(cardId)).isEqualByComparingTo("450");
         assertThatThrownBy(() -> authorize("over-partial", PaymentChannel.TERMINAL, 35001, "over-partial-key"))
                 .isInstanceOf(UnsupportedOperationException.class);
         assertThat(authorize("after-partial", PaymentChannel.TERMINAL, 35000, "after-partial-key").status())
                 .isEqualTo(PaymentStatus.AUTORISEE);
-        recordRefund(account, id, "credit-second", "450", true);
+        assertThat(refund(id, "credit-second", 45000).status()).isEqualTo(PaymentStatus.REMBOURSEE);
         assertThat(payments.committedVirtualBudget(cardId)).isEqualByComparingTo("350");
         assertThat(authorize("after-complete", PaymentChannel.TERMINAL, 45000, "after-complete-key").status())
                 .isEqualTo(PaymentStatus.AUTORISEE);
@@ -598,7 +674,7 @@ class PaymentTransactionPostgresTests {
         UUID account = fundedCard(new BigDecimal("800"), true, null, NOW.plusSeconds(60));
         authorize("used-refund", PaymentChannel.TERMINAL);
         capture("used-refund");
-        recordRefund(account, "used-refund", "credit-used", "600", true);
+        assertThat(refund("used-refund", "credit-used", 60000).status()).isEqualTo(PaymentStatus.REMBOURSEE);
         assertThat(cardStatus(account)).isEqualTo("USED");
         assertThatThrownBy(() -> authorize("reuse-after-refund", PaymentChannel.TERMINAL))
                 .isInstanceOf(PaymentAuthorizationService.SingleUseConflict.class);
