@@ -65,9 +65,8 @@ et valide. Les valeurs UTC des tests servent uniquement aux données fictives.
 
 Une décision bancaire est renvoyée en HTTP 200, y compris un refus.
 Les contrôles de CFL-76 produisent `CARD_BLOCKED`, `CARD_EXPIRED`,
-`INSUFFICIENT_FUNDS` et `LIMIT_EXCEEDED`. Les trois autres motifs communs
-restent disponibles pour les contrôles correspondants. Aucun des six motifs
-supplémentaires proposés dans le brouillon C n'est utilisé.
+`INSUFFICIENT_FUNDS` et `LIMIT_EXCEEDED`. [CFL-83](CFL-83-cartes.md) ajoute
+les refus propres aux cartes virtuelles du brouillon externe v0.2.1.
 
 L'opération conserve le `transactionId` de A. La demande canonique comprend
 ce dernier, le montant, la devise, le commerçant, le canal et l'UUID interne
@@ -98,12 +97,12 @@ OTP sans réservation ne consomme aucun usage. [CFL-77](CFL-77-otp.md) refait ce
 sous le verrou de la source avant de réserver. Un rejeu restitue la décision initiale.
 
 La capture intégrale fait passer la carte à USED au commit PostgreSQL (V51).
-CFL-78 devra enregistrer dans la même transaction le débit de capture,
+Le service de capture enregistre dans la même transaction le débit de capture,
 le paiement CAPTUREE et la réservation CAPTURED. Une annulation avant capture
 avec libération effective de la réservation laisse la carte réutilisable si
 elle reste éligible. Un remboursement après capture ne la réactive pas.
-Un achat distinct sur une carte réservée ou consommée retourne HTTP 409
-avec le code technique CONFLICT, sans ajouter de motif de refus bancaire.
+Un achat distinct pendant une réservation active retourne HTTP 409 CONFLICT.
+Après consommation, il retourne HTTP 200 REFUSEE avec CARD_ALREADY_USED.
 
 ## Budget des cartes virtuelles réutilisables
 
@@ -133,7 +132,6 @@ mal formée ou un UUID de wallet invalide entraîne HTTP 400.
 
 ## Cas à valider avec les équipes
 
-- Confirmer avec B les réponses HTTP ci-dessus. Les restrictions de commerçant
-  et de budget sont contrôlées, mais leur code de refus reste à convenir.
+- Confirmer avec A et B la prise en charge des trois motifs virtuels de CFL-83.
 - La vérification JWE existante exige un BIN de huit chiffres, alors que le
   schéma externe en accepte six à huit. B et C doivent confirmer le format transmis.

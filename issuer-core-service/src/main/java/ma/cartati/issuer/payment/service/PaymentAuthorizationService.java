@@ -208,7 +208,7 @@ public class PaymentAuthorizationService {
             throw new InstrumentUnavailable();
         }
         if (card.getStatus() == CardStatus.USED) {
-            throw new SingleUseConflict();
+            return refuse(payment, PaymentDecisionReason.CARD_ALREADY_USED);
         }
         if (card.getStatus() == CardStatus.BLOCKED) {
             return refuse(payment, PaymentDecisionReason.CARD_BLOCKED);
@@ -220,7 +220,10 @@ public class PaymentAuthorizationService {
             throw new UnsupportedOperationException("Unresolved card or funding policy");
         }
         if (card.getType() == CardType.VIRTUAL) {
-            checkVirtualCard((VirtualCard) card, payment);
+            var refusal = virtualRefusal((VirtualCard) card, payment);
+            if (refusal != null) {
+                return refuse(payment, refusal);
+            }
         }
         if (source.getAvailableBalance().compareTo(amount) < 0) {
             return refuse(payment, PaymentDecisionReason.INSUFFICIENT_FUNDS);
@@ -258,21 +261,21 @@ public class PaymentAuthorizationService {
     }
 
     /** Called under the account lock. A virtual budget spans all business periods. */
-    private void checkVirtualCard(VirtualCard card, PaymentTransaction payment) {
+    private PaymentDecisionReason virtualRefusal(VirtualCard card, PaymentTransaction payment) {
         if (card.isSingleUse() && (reservations.countUnreleasedForCard(card.getId()) > 0
                 || payments.existsByCardIdAndStatusIn(card.getId(),
                         List.of(PaymentStatus.AUTORISEE, PaymentStatus.CAPTUREE, PaymentStatus.REMBOURSEE)))) {
             throw new SingleUseConflict();
         }
         if (!card.permitsMerchant(payment.getMerchantId())) {
-            // The Switch contract has no agreed merchant-restriction refusal code yet.
-            throw new UnsupportedOperationException("Virtual merchant restriction");
+            return PaymentDecisionReason.MERCHANT_NOT_ALLOWED;
         }
         var committed = payments.committedVirtualBudget(card.getId());
         if (committed.add(payment.getAmount()).compareTo(card.getMaxAmount()) > 0) {
             // The cardholder's budget is distinct from the bank's daily and monthly limits.
-            throw new UnsupportedOperationException("Virtual budget exceeded");
+            return PaymentDecisionReason.VIRTUAL_BUDGET_EXCEEDED;
         }
+        return null;
     }
 
     private DecisionResponse refuse(PaymentTransaction payment, PaymentDecisionReason reason) {
