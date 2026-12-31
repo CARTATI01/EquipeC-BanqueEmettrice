@@ -665,6 +665,80 @@ class PaymentTransactionPostgresTests {
     }
 
     @Test
+    void refundRejectsMissingPendingRefusedAuthorizedAndCancelledPayments() {
+        var account = fundedCard();
+        assertThatThrownBy(() -> refund("cfl84-missing", "missing-credit", 1))
+                .isInstanceOf(PaymentAuthorizationService.PaymentNotFound.class);
+        assertThat(authorize("cfl84-pending", PaymentChannel.ONLINE).status()).isEqualTo(PaymentStatus.EN_ATTENTE);
+        assertThat(authorize("cfl84-refused", PaymentChannel.TERMINAL, 100001, "cfl84-refused-key").status())
+                .isEqualTo(PaymentStatus.REFUSEE);
+        assertThat(authorize("cfl84-cancel", PaymentChannel.TERMINAL).status()).isEqualTo(PaymentStatus.AUTORISEE);
+        for (String id : java.util.List.of("cfl84-pending", "cfl84-refused", "cfl84-cancel")) {
+            assertThatThrownBy(() -> refund(id, "credit-" + id, 1)).isInstanceOf(PaymentRefundService.Conflict.class);
+        }
+        assertSourceBalances(account, "1000", "600", "400");
+        assertThat(reverse("cfl84-cancel", "cfl84-reversal-key").status()).isEqualTo(PaymentStatus.ANNULEE);
+        assertThatThrownBy(() -> refund("cfl84-cancel", "credit-after-cancel", 1))
+                .isInstanceOf(PaymentRefundService.Conflict.class);
+        assertSourceBalances(account, "1000", "0", "1000");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ledger_entries WHERE funding_source_id=?",
+                Long.class, account)).isZero();
+    }
+
+    @Test
+    void complementaryConcurrentRefundsCloseTheCaptureAndLinkBothCredits() throws Exception {
+        var account = fundedCard();
+        String id = "cfl84-split";
+        authorize(id, PaymentChannel.TERMINAL);
+        capture(id);
+        var captureId = payments.findByTransactionId(id).orElseThrow().getCaptureLedgerEntryId();
+        var results = compete(() -> refund(id, "cfl84-left", 12345), () -> refund(id, "cfl84-right", 47655));
+        assertThat(results).extracting(DecisionResponse::status)
+                .containsExactlyInAnyOrder(PaymentStatus.CAPTUREE, PaymentStatus.REMBOURSEE);
+        assertThat(refund(id, "cfl84-left", 12345)).isEqualTo(results.getFirst());
+        assertThat(refund(id, "cfl84-right", 47655)).isEqualTo(results.getLast());
+        assertThatThrownBy(() -> refund(id, "cfl84-extra", 1)).isInstanceOf(PaymentRefundService.Conflict.class);
+        var payment = payments.findByTransactionId(id).orElseThrow();
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.REMBOURSEE);
+        assertThat(jdbc.queryForList("""
+                SELECT r.refund_id FROM refunds r JOIN ledger_entries e ON e.id = r.ledger_entry_id
+                WHERE r.payment_transaction_id = ? AND e.original_entry_id = ? AND e.funding_source_id = ?
+                  AND e.transaction_id = ? AND e.operation_id = r.refund_id AND e.amount = r.amount
+                  AND e.currency = r.currency AND e.direction = 'CREDIT' AND e.entry_type = 'REFUND'
+                """, String.class, payment.getId(), captureId, account, id))
+                .containsExactlyInAnyOrder("cfl84-left", "cfl84-right");
+        assertSourceBalances(account, "1000", "0", "1000");
+    }
+
+    @Test
+    void failureAfterRefundFlushRollsBackCreditStatusAndReplayBeforeRetry() {
+        var account = fundedCard();
+        String id = "cfl84-rollback";
+        authorize(id, PaymentChannel.TERMINAL);
+        capture(id);
+        var paymentId = payments.findByTransactionId(id).orElseThrow().getId();
+        assertThatThrownBy(() -> refundService.refund(id, new RefundRequest("cfl84-final", 60000, "EUR"),
+                "test-switch", "refund-request-cfl84-final")).isInstanceOf(PaymentRefundService.Conflict.class);
+        assertThatThrownBy(() -> transactions.executeWithoutResult(status -> {
+            assertThat(refund(id, "cfl84-final", 60000).status()).isEqualTo(PaymentStatus.REMBOURSEE);
+            entities.flush();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM refunds WHERE payment_transaction_id=?",
+                    Long.class, paymentId)).isEqualTo(1L);
+            throw new IllegalStateException("Simulated failure before commit");
+        })).isInstanceOf(IllegalStateException.class).hasMessage("Simulated failure before commit");
+        assertSourceBalances(account, "400", "0", "400");
+        assertThat(payments.findByTransactionId(id).orElseThrow().getStatus()).isEqualTo(PaymentStatus.CAPTUREE);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM refunds WHERE payment_transaction_id=?",
+                Long.class, paymentId)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ledger_entries WHERE transaction_id=? AND entry_type='REFUND'",
+                Long.class, id)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM idempotency_records WHERE operation_type='PAYMENT_REFUND' AND idempotency_key=?",
+                Long.class, "refund-request-cfl84-final")).isZero();
+        assertThat(refund(id, "cfl84-final", 60000).status()).isEqualTo(PaymentStatus.REMBOURSEE);
+        assertSourceBalances(account, "1000", "0", "1000");
+    }
+
+    @Test
     void refundHttpReplaysTheOriginalResponseAndRejectsReusedIdentifiers() throws Exception {
         var account = fundedCard();
         String id = "refund-http";

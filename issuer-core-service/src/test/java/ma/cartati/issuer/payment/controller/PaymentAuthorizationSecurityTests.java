@@ -39,6 +39,7 @@ class PaymentAuthorizationSecurityTests extends IsolatedH2IntegrationTest {
     @Autowired private MockMvc mvc;
     @MockitoBean private PaymentAuthorizationService service;
     @MockitoBean private ma.cartati.issuer.payment.service.PaymentCaptureService captures;
+    @MockitoBean private ma.cartati.issuer.payment.service.PaymentRefundService refunds;
     private static final String KEY = UUID.randomUUID().toString() + UUID.randomUUID();
 
     @DynamicPropertySource
@@ -58,6 +59,30 @@ class PaymentAuthorizationSecurityTests extends IsolatedH2IntegrationTest {
         var token = new SignedJWT(new JWSHeader(algorithm), claims.build());
         token.sign(new MACSigner(key));
         return "Bearer " + token.serialize();
+    }
+
+    @Test
+    void refundRequiresAuthenticatedSwitchAndForwardsOriginalIdentifiers() throws Exception {
+        String path = "/api/transactions/tx-cfl84/refunds";
+        String body = """
+                {"refundId":"op-cfl84","amount":15001,"currency":"MAD"}
+                """;
+        var token = bearer(claims(), JWSAlgorithm.HS256, KEY);
+        assertThat(mvc.perform(post(path).contentType("application/json").content(body))
+                .andReturn().getResponse().getStatus()).isEqualTo(401);
+        assertThat(mvc.perform(post(path).contentType("application/json").content(body)
+                .header("Authorization", token).header("Idempotency-Key", "refund-cfl84-key"))
+                .andReturn().getResponse().getStatus()).isEqualTo(400);
+        verifyNoInteractions(refunds);
+        var input = new ma.cartati.issuer.payment.dto.request.RefundRequest("op-cfl84", 15001, "MAD");
+        when(refunds.refund("tx-cfl84", input, "transaction-routing-service", "refund-cfl84-key"))
+                .thenReturn(new DecisionResponse("tx-cfl84", PaymentStatus.CAPTUREE, null, null));
+        var response = mvc.perform(post(path).contentType("application/json").content(body)
+                .header("Authorization", token).header("Idempotency-Key", "refund-cfl84-key")
+                .header("X-Correlation-ID", "correlation-cfl84")).andReturn().getResponse();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(response.getContentAsString()).contains("tx-cfl84", "CAPTUREE");
+        verify(refunds).refund("tx-cfl84", input, "transaction-routing-service", "refund-cfl84-key");
     }
 
     @Test
