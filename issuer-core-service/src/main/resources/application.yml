@@ -43,6 +43,10 @@ management:
 
 issuer:
   payment:
+    otp:
+      ttl-seconds: 300
+      max-attempts: 3
+      key-version: v1
     calendar:
       zone: Africa/Casablanca
       cutoff: "00:00"

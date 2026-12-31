@@ -81,7 +81,7 @@ modifie ni la réservation ni l'état courant d'une transaction annulée.
 
 Une première réservation bloque toute nouvelle autorisation, même si le compte
 et le budget permettent un second achat. La carte reste ACTIVE. Une attente
-OTP sans réservation ne consomme aucun usage. CFL-77 devra refaire ce contrôle
+OTP sans réservation ne consomme aucun usage. [CFL-77](CFL-77-otp.md) refait ce contrôle
 sous le verrou de la source avant de réserver. Un rejeu restitue la décision initiale.
 
 La capture intégrale fait passer la carte à USED au commit PostgreSQL (V51).

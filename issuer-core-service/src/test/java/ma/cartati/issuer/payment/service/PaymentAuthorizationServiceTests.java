@@ -79,7 +79,7 @@ class PaymentAuthorizationServiceTests {
                 .thenAnswer(call -> call.getArgument(1, Supplier.class).get());
         var service = new PaymentAuthorizationService(provider, cards, sources, payments,
                 mock(ReversalRepository.class), usages, holds, idempotency,
-                new ObjectMapper(), Clock.fixed(now, ZoneOffset.UTC));
+                new ObjectMapper(), Clock.fixed(now, ZoneOffset.UTC), mock(PaymentOtpService.class));
         var input = new AuthorizationRequest("test-payment", 5000, "MAD", "shop", PaymentChannel.TERMINAL,
                 "12345678", "1234", "test", "key", null);
         var result = service.authorize(input, "test-switch", "test-request-key-1",

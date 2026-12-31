@@ -14,6 +14,8 @@ import ma.cartati.issuer.card.enums.CardType;
 import ma.cartati.issuer.card.jwe.JweDecryptionService;
 import ma.cartati.issuer.card.repository.CardRepository;
 import ma.cartati.issuer.funding.repository.FundingSourceRepository;
+import ma.cartati.issuer.funding.entity.FundingSource;
+import ma.cartati.issuer.payment.dto.request.OtpRequest;
 import ma.cartati.issuer.idempotency.service.IdempotencyService;
 import ma.cartati.issuer.limit.entity.LimitUsage;
 import ma.cartati.issuer.limit.enums.LimitPeriod;
@@ -46,11 +48,12 @@ public class PaymentAuthorizationService {
     private final IdempotencyService idempotency;
     private final ObjectMapper mapper;
     private final Clock clock;
+    private final PaymentOtpService otp;
 
     public PaymentAuthorizationService(ObjectProvider<JweDecryptionService> verification, CardRepository cards,
             FundingSourceRepository sources, PaymentTransactionRepository payments, ReversalRepository reversals,
             LimitUsageRepository usages, FundReservationRepository reservations, IdempotencyService idempotency,
-            ObjectMapper mapper, @Qualifier("bankAccountClock") Clock clock) {
+            ObjectMapper mapper, @Qualifier("bankAccountClock") Clock clock, PaymentOtpService otp) {
         this.verification = verification;
         this.cards = cards;
         this.sources = sources;
@@ -61,6 +64,7 @@ public class PaymentAuthorizationService {
         this.idempotency = idempotency;
         this.mapper = mapper;
         this.clock = clock;
+        this.otp = otp;
     }
 
     /** Internal only. The caller authenticates the switch and supplies the bank's business calendar. */
@@ -90,12 +94,54 @@ public class PaymentAuthorizationService {
             }
             return new IdempotencyService.Response(200, json(decide(input, cardId, calendar)));
         });
+        return readDecision(result);
+    }
+
+    private DecisionResponse readDecision(IdempotencyService.Response result) {
         try {
             return mapper.readValue(result.snapshot(), DecisionResponse.class);
         } catch (JsonProcessingException ex) {
             throw new IllegalStateException("Invalid authorization snapshot");
         }
     }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public DecisionResponse confirmOtp(String transactionId, OtpRequest input, String switchId, String key,
+                                       BusinessCalendar calendar) {
+        try (input) {
+            if (transactionId == null || transactionId.isBlank() || switchId == null || switchId.isBlank()) {
+                throw new IllegalArgumentException("Invalid confirmation context");
+            }
+            // A new user entry requires a new key. Never include the OTP in the canonical request.
+            var request = new IdempotencyService.Request(switchId, "PAYMENT_OTP", "payments",
+                    key, json(List.of(transactionId)), clock.instant());
+            return readDecision(idempotency.executeSerializedInCurrentTransaction(request, () -> {
+                payments.lockTransactionId(transactionId);
+                var payment = payments.findByTransactionId(transactionId).orElseThrow(PaymentNotFound::new);
+                if (payment.getChannel() != PaymentChannel.ONLINE || !payment.isPending()
+                        || payment.getDecisionReason() != PaymentDecisionReason.OTP_REQUIRED
+                        || reversals.findByTransactionId(transactionId).isPresent()) {
+                    throw new PaymentOtpService.Conflict();
+                }
+                var source = sources.findByIdForUpdate(payment.getFundingSourceId())
+                        .orElseThrow(() -> new IllegalStateException("Missing funding source"));
+                var card = cards.findById(payment.getCardId()).orElseThrow(InstrumentUnavailable::new);
+                if (!payment.getFundingSourceId().equals(card.getFundingSourceId())) {
+                    throw new IllegalStateException("Card funding source changed");
+                }
+                Instant now = clock.instant();
+                var decision = switch (otp.check(payment, input.otp(), now)) {
+                    case VERIFIED -> evaluate(payment, card, source, calendar, now, true);
+                    case EXPIRED, EXHAUSTED -> refuse(payment, PaymentDecisionReason.INVALID_OTP);
+                    case PENDING -> DecisionResponse.from(payment);
+                    default -> throw new PaymentOtpService.Conflict();
+                };
+                return new IdempotencyService.Response(200, json(decision));
+            }));
+        }
+    }
+
+    public static final class PaymentNotFound extends RuntimeException {}
 
     private UUID resolveCard(AuthorizationRequest input) {
         if (input.channel() == PaymentChannel.MOBILE_WALLET) {
@@ -144,9 +190,6 @@ public class PaymentAuthorizationService {
         var source = sources.findByIdForUpdate(sourceId)
                 .orElseThrow(() -> new IllegalStateException("Missing funding source"));
         var card = cards.findById(cardId).orElseThrow(InstrumentUnavailable::new);
-        if (card.getStatus() == CardStatus.CLOSED) {
-            throw new InstrumentUnavailable();
-        }
         if (!sourceId.equals(card.getFundingSourceId())) {
             throw new IllegalStateException("Card funding source changed");
         }
@@ -155,6 +198,15 @@ public class PaymentAuthorizationService {
         var payment = new PaymentTransaction(input.transactionId(), amount, input.currency(), input.channel(),
                 input.merchantId(), now);
         payment.associateCard(card);
+        return evaluate(payment, card, source, calendar, now, false);
+    }
+
+    private DecisionResponse evaluate(PaymentTransaction payment, Card card, FundingSource source,
+                                      BusinessCalendar calendar, Instant now, boolean otpVerified) {
+        BigDecimal amount = payment.getAmount();
+        if (card.getStatus() == CardStatus.CLOSED) {
+            throw new InstrumentUnavailable();
+        }
         if (card.getStatus() == CardStatus.USED) {
             throw new SingleUseConflict();
         }
@@ -179,9 +231,11 @@ public class PaymentAuthorizationService {
                 || monthly.getUsed().add(amount).compareTo(card.getPolicy().getMonthlyLimit()) > 0) {
             return refuse(payment, PaymentDecisionReason.LIMIT_EXCEEDED);
         }
-        if (input.channel() == PaymentChannel.ONLINE) {
+        if (payment.getChannel() == PaymentChannel.ONLINE && !otpVerified) {
             payment.requireOtp();
-            return DecisionResponse.from(payments.save(payment));
+            var pending = payments.save(payment);
+            otp.issue(pending, card.getHolderId(), now);
+            return DecisionResponse.from(pending);
         }
 
         source.reserve(amount);

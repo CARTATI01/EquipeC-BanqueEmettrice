@@ -111,6 +111,7 @@ class PaymentAuthorizationSecurityTests extends IsolatedH2IntegrationTest {
         var user = bearer(claims().claim("role", "ROLE_CLIENT").claim("token_type", "USER"),
                 JWSAlgorithm.HS256, KEY);
         for (var request : java.util.List.of(get("/api/card-encryption-keys/current"),
+                post("/api/authorizations/id/otp"),
                 post("/api/transactions/id/capture"), post("/api/transactions/id/reversal"),
                 post("/api/transactions/id/refunds"))) {
             assertThat(mvc.perform(request.header("Authorization", user))

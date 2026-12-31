@@ -6,6 +6,8 @@ import java.util.regex.Pattern;
 import ma.cartati.issuer.card.jwe.JweRejectedException;
 import ma.cartati.issuer.exception.ApiError;
 import ma.cartati.issuer.payment.dto.request.AuthorizationRequest;
+import ma.cartati.issuer.payment.dto.request.OtpRequest;
+import ma.cartati.issuer.payment.service.PaymentOtpService;
 import ma.cartati.issuer.payment.dto.response.DecisionResponse;
 import ma.cartati.issuer.payment.service.PaymentAuthorizationService;
 import ma.cartati.issuer.payment.service.PaymentAuthorizationService.BusinessCalendar;
@@ -22,6 +24,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.transaction.TransactionException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
@@ -48,21 +51,44 @@ public class PaymentAuthorizationController {
             produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<DecisionResponse> authorize(Authentication authentication,
             @RequestHeader HttpHeaders headers, @RequestBody AuthorizationRequest request) {
+        var caller = switchCaller(authentication);
+        var decision = service.authorize(request, caller.serviceId(), requestKey(headers),
+                calendar.orElseThrow(() -> new IllegalStateException("Payment calendar unavailable")));
+        log.info("Payment authorization response transactionId={} correlationId={} status={}",
+                traceId(decision.transactionId()), traceId(headers.getFirst("X-Correlation-ID")), decision.status());
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(decision);
+    }
+
+    @PostMapping(path = "/api/authorizations/{transactionId}/otp", consumes = MediaType.APPLICATION_JSON_VALUE,
+            produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<DecisionResponse> confirmOtp(Authentication authentication,
+            @RequestHeader HttpHeaders headers, @PathVariable String transactionId, @RequestBody OtpRequest input) {
+        try (input) {
+            var caller = switchCaller(authentication);
+            var decision = service.confirmOtp(transactionId, input, caller.serviceId(), requestKey(headers),
+                    calendar.orElseThrow(() -> new IllegalStateException("Payment calendar unavailable")));
+            log.info("Payment confirmation response transactionId={} correlationId={} status={}",
+                    traceId(decision.transactionId()), traceId(headers.getFirst("X-Correlation-ID")), decision.status());
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(decision);
+        }
+    }
+
+    private static SwitchPrincipal switchCaller(Authentication authentication) {
         if (authentication == null || !authentication.isAuthenticated()
                 || !(authentication.getPrincipal() instanceof SwitchPrincipal caller)
                 || caller.serviceId() == null || caller.serviceId().isBlank()) {
             throw new AccessDeniedException("Switch authentication required");
         }
+        return caller;
+    }
+
+    private static String requestKey(HttpHeaders headers) {
         String key = required(headers, "Idempotency-Key");
-        String correlationId = required(headers, "X-Correlation-ID");
+        required(headers, "X-Correlation-ID");
         if (key.length() < 16 || key.length() > 128) {
             throw new IllegalArgumentException("Invalid idempotency key");
         }
-        var decision = service.authorize(request, caller.serviceId(), key,
-                calendar.orElseThrow(() -> new IllegalStateException("Payment calendar unavailable")));
-        log.info("Payment authorization response transactionId={} correlationId={} status={}",
-                traceId(decision.transactionId()), traceId(correlationId), decision.status());
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(decision);
+        return key;
     }
 
     // Only filter log output. Keep the identifiers unchanged in the business request and response.
@@ -82,6 +108,18 @@ public class PaymentAuthorizationController {
             throw new IllegalArgumentException("Invalid request header");
         }
         return values.getFirst();
+    }
+
+    @ExceptionHandler(PaymentOtpService.Conflict.class)
+    ResponseEntity<ApiError> unavailableChallenge() {
+        return ResponseEntity.status(409).cacheControl(CacheControl.noStore())
+                .body(ApiError.of("CONFLICT", "Confirmation indisponible"));
+    }
+
+    @ExceptionHandler(PaymentAuthorizationService.PaymentNotFound.class)
+    ResponseEntity<ApiError> missingPayment() {
+        return ResponseEntity.status(404).cacheControl(CacheControl.noStore())
+                .body(ApiError.of("NOT_FOUND", "Transaction introuvable"));
     }
 
     @ExceptionHandler(PaymentAuthorizationService.SingleUseConflict.class)

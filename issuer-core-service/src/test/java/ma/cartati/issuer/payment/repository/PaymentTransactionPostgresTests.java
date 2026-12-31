@@ -36,6 +36,9 @@ import ma.cartati.issuer.card.repository.CardLimitPolicyRepository;
 import ma.cartati.issuer.idempotency.service.IdempotencyService;
 import ma.cartati.issuer.limit.enums.LimitPeriod;
 import ma.cartati.issuer.payment.dto.request.AuthorizationRequest;
+import ma.cartati.issuer.payment.dto.request.OtpRequest;
+import ma.cartati.issuer.payment.service.PaymentOtpService;
+import ma.cartati.issuer.payment.service.OtpDeliveryService;
 import ma.cartati.issuer.payment.controller.PaymentAuthorizationController;
 import ma.cartati.issuer.payment.service.PaymentBusinessCalendar;
 import ma.cartati.issuer.payment.dto.response.DecisionResponse;
@@ -70,7 +73,8 @@ import org.testcontainers.containers.PostgreSQLContainer;
 
 @EnabledIfSystemProperty(named = "cfl33.postgres.tests", matches = "true")
 @DataJpaTest(showSql = false)
-@Import({PaymentAuthorizationService.class, IdempotencyService.class, PaymentTransactionPostgresTests.Configuration.class})
+@Import({PaymentAuthorizationService.class, PaymentOtpService.class, IdempotencyService.class,
+        PaymentTransactionPostgresTests.Configuration.class})
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test")
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
@@ -82,7 +86,28 @@ class PaymentTransactionPostgresTests {
         @Bean Clock bankAccountClock() { return Clock.fixed(NOW, ZoneOffset.UTC); }
         @Bean ObjectMapper mapper() { return new ObjectMapper(); }
         @Bean JweDecryptionService verification() { return mock(JweDecryptionService.class); }
+        @Bean TestDelivery delivery() { return new TestDelivery(); }
     }
+
+    static class TestDelivery implements OtpDeliveryService {
+        private char[] current;
+        private int sent;
+        private boolean fail;
+
+        @Override
+        public void send(UUID holderId, UUID paymentId, char[] code, Instant expiresAt) {
+            if (fail) {
+                throw new IllegalStateException("Simulated delivery failure");
+            }
+            if (current != null) {
+                java.util.Arrays.fill(current, '\0');
+            }
+            current = code.clone();
+            sent++;
+        }
+    }
+
+    @Autowired private TestDelivery delivery;
 
     @Autowired private PaymentAuthorizationService authorizations;
     @Autowired private JweDecryptionService verification;
@@ -575,6 +600,99 @@ class PaymentTransactionPostgresTests {
     }
 
     @Test
+    void otpRetryDoesNotSendTwiceOrReserveTwice() {
+        UUID account = fundedCard();
+        int sent = delivery.sent;
+        var initial = authorize("online-confirm", PaymentChannel.ONLINE);
+        assertThat(authorize("online-confirm", PaymentChannel.ONLINE)).isEqualTo(initial);
+        assertThat(delivery.sent).isEqualTo(sent + 1);
+        var payment = payments.findByTransactionId("online-confirm").orElseThrow();
+        var challenge = challenges.findByPaymentTransactionId(payment.getId()).orElseThrow();
+        assertThat(challenge.getExpiresAt()).isEqualTo(NOW.plusSeconds(300));
+        assertThat(challenge.getMaxAttempts()).isEqualTo(3);
+        var approved = confirm("online-confirm", "success", false);
+        assertThat(approved.status()).isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(confirm("online-confirm", "success", false)).isEqualTo(approved);
+        assertThatThrownBy(() -> confirm("online-confirm", "reuse", false))
+                .isInstanceOf(PaymentOtpService.Conflict.class);
+        assertThat(available(account)).isEqualByComparingTo("400");
+        assertThat(challenges.findByPaymentTransactionId(payment.getId()).orElseThrow().getStatus())
+                .isEqualTo(OtpChallengeStatus.VERIFIED);
+    }
+
+    private DecisionResponse confirm(String id, String attempt, boolean wrong) {
+        char[] digits = delivery.current.clone();
+        if (wrong) {
+            digits[0] = digits[0] == '0' ? '1' : '0';
+        }
+        return authorizations.confirmOtp(id, new OtpRequest(digits), "test-switch", "otp-attempt-" + id + "-" + attempt,
+                new PaymentBusinessCalendar("UTC", "00:00"));
+    }
+
+    @Test
+    void onlyDistinctAttemptsCountAndThirdErrorRefusesPayment() {
+        UUID account = fundedCard();
+        var waiting = authorize("online-wrong", PaymentChannel.ONLINE);
+        assertThat(confirm("online-wrong", "first", true)).isEqualTo(waiting);
+        assertThat(confirm("online-wrong", "first", true)).isEqualTo(waiting);
+        assertThat(confirm("online-wrong", "second", true)).isEqualTo(waiting);
+        var decision = confirm("online-wrong", "third", true);
+        assertThat(decision.status()).isEqualTo(PaymentStatus.REFUSEE);
+        assertThat(decision.reason()).isEqualTo(PaymentDecisionReason.INVALID_OTP);
+        var payment = payments.findByTransactionId("online-wrong").orElseThrow();
+        var challenge = challenges.findByPaymentTransactionId(payment.getId()).orElseThrow();
+        assertThat(challenge.getAttemptCount()).isEqualTo(3);
+        assertThat(challenge.getStatus()).isEqualTo(OtpChallengeStatus.EXHAUSTED);
+        assertThatThrownBy(() -> confirm("online-wrong", "fourth", false))
+                .isInstanceOf(PaymentOtpService.Conflict.class);
+        assertThat(available(account)).isEqualByComparingTo("1000");
+    }
+
+    @Test
+    void otpRechecksAvailableBalanceAfterCompetingPurchase() {
+        UUID account = fundedCard();
+        authorize("otp-funds", PaymentChannel.ONLINE);
+        authorize("other-purchase", PaymentChannel.TERMINAL);
+        assertThat(confirm("otp-funds", "valid", false).reason()).isEqualTo(PaymentDecisionReason.INSUFFICIENT_FUNDS);
+        assertThat(available(account)).isEqualByComparingTo("400");
+    }
+
+    @Test
+    void deliveryFailureRollsBackAndAllowsRetry() {
+        fundedCard();
+        delivery.fail = true;
+        try {
+            assertThatThrownBy(() -> authorize("otp-delivery", PaymentChannel.ONLINE))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("Payment OTP delivery unavailable");
+        } finally {
+            delivery.fail = false;
+        }
+        assertThat(payments.findByTransactionId("otp-delivery")).isEmpty();
+        assertThat(authorize("otp-delivery", PaymentChannel.ONLINE).reason())
+                .isEqualTo(PaymentDecisionReason.OTP_REQUIRED);
+    }
+
+    @Test
+    void concurrentOtpSubmissionsCanOnlyAuthorizeOnce() throws Exception {
+        UUID account = fundedCard();
+        authorize("otp-concurrent", PaymentChannel.ONLINE);
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var attempts = java.util.List.of("left", "right").stream().map(key -> pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                try {
+                    return confirm("otp-concurrent", key, false).status().name();
+                } catch (PaymentOtpService.Conflict conflict) {
+                    return "CONFLICT";
+                }
+            })).toList();
+            assertThat(java.util.List.of(attempts.getFirst().get(30, TimeUnit.SECONDS),
+                    attempts.getLast().get(30, TimeUnit.SECONDS))).containsExactlyInAnyOrder("AUTORISEE", "CONFLICT");
+        }
+        assertThat(available(account)).isEqualByComparingTo("400");
+    }
+
+    @Test
     void onlineWaitsWithoutHoldingFunds() {
         UUID account = fundedCard();
         var decision = authorize("online", PaymentChannel.ONLINE);
@@ -695,6 +813,9 @@ class PaymentTransactionPostgresTests {
 
     @DynamicPropertySource
     static void configure(DynamicPropertyRegistry properties) throws SQLException {
+        byte[] testKey = new byte[32];
+        new java.security.SecureRandom().nextBytes(testKey);
+        properties.add("issuer.payment.otp.key", () -> java.util.Base64.getEncoder().encodeToString(testKey));
         DB.start();
         try (var connection = DriverManager.getConnection(DB.getJdbcUrl(), DB.getUsername(), DB.getPassword());
              var statement = connection.createStatement()) {

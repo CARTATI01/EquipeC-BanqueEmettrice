@@ -34,6 +34,7 @@ class IssuerSecurityConfiguration {
         var paths = PathPatternRequestMatcher.withDefaults();
         var switchRoutes = new OrRequestMatcher(
                 paths.matcher(HttpMethod.POST, "/api/authorizations"),
+                paths.matcher(HttpMethod.POST, "/api/authorizations/{transactionId}/otp"),
                 paths.matcher(HttpMethod.GET, "/api/card-encryption-keys/current"),
                 paths.matcher(HttpMethod.POST, "/api/transactions/{transactionId}/capture"),
                 paths.matcher(HttpMethod.POST, "/api/transactions/{transactionId}/reversal"),

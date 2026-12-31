@@ -7,5 +7,6 @@ import org.springframework.data.repository.Repository;
 
 public interface OtpChallengeRepository extends Repository<OtpChallenge, UUID> {
     OtpChallenge save(OtpChallenge record);
+    OtpChallenge saveAndFlush(OtpChallenge record);
     Optional<OtpChallenge> findByPaymentTransactionId(UUID paymentTransactionId);
 }

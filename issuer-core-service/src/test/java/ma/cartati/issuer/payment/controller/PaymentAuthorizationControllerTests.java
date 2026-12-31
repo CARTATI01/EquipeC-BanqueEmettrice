@@ -49,6 +49,31 @@ class PaymentAuthorizationControllerTests {
             new PaymentAuthorizationController(service, Optional.of(calendar)))
             .setControllerAdvice(new IssuerExceptionHandler()).build();
 
+    private MockHttpServletRequestBuilder otpRequest(String value) {
+        return post("/api/authorizations/payment-1/otp").contentType(MediaType.APPLICATION_JSON)
+                .header("Idempotency-Key", KEY).header("X-Correlation-ID", "test-correlation")
+                .content("{\"otp\":\"" + value + "\"}")
+                .principal(UsernamePasswordAuthenticationToken.authenticated(
+                        new SwitchPrincipal("switch-test"), null, List.of()));
+    }
+
+    @Test
+    void otpDecisionDoesNotExposeCode() throws Exception {
+        when(service.confirmOtp(eq("payment-1"), any(), eq("switch-test"), eq(KEY), same(calendar)))
+                .thenReturn(new DecisionResponse("payment-1", PaymentStatus.EN_ATTENTE,
+                        PaymentDecisionReason.OTP_REQUIRED, null));
+        mvc.perform(otpRequest("0".repeat(6))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.reason").value("OTP_REQUIRED"))
+                .andExpect(jsonPath("$.otp").doesNotExist());
+    }
+
+    @Test
+    void malformedOtpDoesNotConsumeAttempt() throws Exception {
+        mvc.perform(otpRequest("invalid")).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.otp").doesNotExist());
+        verifyNoInteractions(service);
+    }
+
     private MockHttpServletRequestBuilder request() {
         return post("/api/authorizations").contentType(MediaType.APPLICATION_JSON).content(BODY)
                 .principal(UsernamePasswordAuthenticationToken.authenticated(
