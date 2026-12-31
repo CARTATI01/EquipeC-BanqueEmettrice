@@ -39,6 +39,10 @@ import ma.cartati.issuer.payment.dto.request.AuthorizationRequest;
 import ma.cartati.issuer.payment.dto.request.OtpRequest;
 import ma.cartati.issuer.payment.service.PaymentOtpService;
 import ma.cartati.issuer.payment.service.FundReservationService;
+import ma.cartati.issuer.payment.service.PaymentCaptureService;
+import ma.cartati.issuer.payment.dto.request.CaptureRequest;
+import ma.cartati.issuer.ledger.repository.LedgerEntryRepository;
+import ma.cartati.issuer.ledger.service.LedgerEntryService;
 import ma.cartati.issuer.payment.service.OtpDeliveryService;
 import ma.cartati.issuer.payment.controller.PaymentAuthorizationController;
 import ma.cartati.issuer.payment.service.PaymentBusinessCalendar;
@@ -75,6 +79,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 @EnabledIfSystemProperty(named = "cfl33.postgres.tests", matches = "true")
 @DataJpaTest(showSql = false)
 @Import({PaymentAuthorizationService.class, PaymentOtpService.class, FundReservationService.class, IdempotencyService.class,
+        PaymentCaptureService.class, LedgerEntryService.class, LedgerEntryRepository.class,
         PaymentTransactionPostgresTests.Configuration.class})
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test")
@@ -117,6 +122,7 @@ class PaymentTransactionPostgresTests {
 
     @Autowired private PaymentAuthorizationService authorizations;
     @Autowired private FundReservationService holds;
+    @Autowired private PaymentCaptureService captures;
     @Autowired private JweDecryptionService verification;
     @Autowired private CardLimitPolicyRepository policies;
     @Autowired private FundReservationRepository reservations;
@@ -303,7 +309,7 @@ class PaymentTransactionPostgresTests {
         assertThat(available(account)).isEqualByComparingTo("400");
         assertThat(authorize("virtual-single", PaymentChannel.TERMINAL, 60000, "single-replay-key"))
                 .isEqualTo(first);
-        settleVirtual(account, "virtual-single", true);
+        capture("virtual-single");
         assertThat(cardStatus(account)).isEqualTo("USED");
         assertThat(available(account)).isEqualByComparingTo("400");
         assertThat(authorize("virtual-single", PaymentChannel.TERMINAL)).isEqualTo(first);
@@ -318,30 +324,113 @@ class PaymentTransactionPostgresTests {
         return jdbc.queryForObject("SELECT status FROM cards WHERE account_id=?", String.class, account);
     }
 
-    private void settleVirtual(UUID account, String id, boolean capture) {
-        if (!capture) {
-            holds.releaseForCancellation(id, PaymentDecisionReason.MERCHANT_CANCELLATION,
-                    new PaymentBusinessCalendar("UTC", "00:00"));
-            return;
+    private DecisionResponse capture(String id) {
+        return captures.capture(id, new CaptureRequest("capture-" + id, 60000, "MAD"), "test-switch",
+                "capture-key-" + id, new PaymentBusinessCalendar("UTC", "00:00"));
+    }
+
+    private void cancel(String id) {
+        holds.releaseForCancellation(id, PaymentDecisionReason.MERCHANT_CANCELLATION,
+                new PaymentBusinessCalendar("UTC", "00:00"));
+    }
+
+    @Test
+    void httpCaptureChecksTransactionAndReplaysDecision() throws Exception {
+        var account = fundedCard();
+        authorize("http-capture", PaymentChannel.TERMINAL);
+        var controller = new ma.cartati.issuer.payment.controller.PaymentCaptureController(captures,
+                Optional.of(new PaymentBusinessCalendar("UTC", "00:00")));
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller)
+                .setControllerAdvice(new ma.cartati.issuer.exception.IssuerExceptionHandler()).build();
+        var principal = org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated(
+                new PaymentAuthorizationController.SwitchPrincipal("test-switch"), null, java.util.List.of());
+        java.util.function.BiFunction<String, Integer, org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder>
+                request = (id, amount) -> org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .post("/api/transactions/{id}/capture", id).principal(principal).contentType("application/json")
+                .header("Idempotency-Key", "http-capture-key-1").header("X-Correlation-ID", "capture-test")
+                .content("""
+                        {"operationId":"op-http-capture","amount":%d,"currency":"MAD"}
+                        """.formatted(amount));
+        assertThat(mvc.perform(request.apply("missing", 60000)).andReturn().getResponse().getStatus()).isEqualTo(404);
+        assertThat(mvc.perform(request.apply("http-capture", 59999)).andReturn().getResponse().getStatus()).isEqualTo(409);
+        var response = mvc.perform(request.apply("http-capture", 60000)).andReturn().getResponse();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(response.getContentAsString()).contains("CAPTUREE", "http-capture");
+        assertThat(mvc.perform(request.apply("http-capture", 60000)).andReturn().getResponse().getContentAsString())
+                .isEqualTo(response.getContentAsString());
+        assertThat(mvc.perform(request.apply("http-capture", 59999)).andReturn().getResponse().getStatus()).isEqualTo(409);
+        assertThat(available(account)).isEqualByComparingTo("400");
+    }
+
+    @Test
+    void concurrentCaptureReplaysOneDebitAndConsumesBothLimits() throws Exception {
+        var account = fundedCard();
+        String id = "parallel-capture";
+        authorize(id, PaymentChannel.TERMINAL);
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            java.util.concurrent.Callable<DecisionResponse> task = () -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return capture(id);
+            };
+            var left = pool.submit(task);
+            var right = pool.submit(task);
+            var decision = left.get(30, TimeUnit.SECONDS);
+            assertThat(decision.status()).isEqualTo(PaymentStatus.CAPTUREE);
+            assertThat(right.get(30, TimeUnit.SECONDS)).isEqualTo(decision);
         }
-        transactions.executeWithoutResult(status -> {
-            var source = sources.findByIdForUpdate(account).orElseThrow();
-            var payment = payments.findByTransactionId(id).orElseThrow();
-            var hold = reservations.findByPaymentTransactionId(payment.getId()).orElseThrow();
-            var amount = payment.getAmount();
-            source.capture(amount);
-            var debit = new LedgerEntry(account, "capture-" + id, id, amount, "MAD",
-                    LedgerDirection.DEBIT, LedgerEntryType.CAPTURE, null, NOW);
-            entities.persist(debit);
-            payment.markCaptured(debit);
-            hold.settle(payment);
-            for (var period : LimitPeriod.values()) {
-                var start = new PaymentBusinessCalendar("UTC", "00:00").window(period, NOW).start();
-                var usage = usages.findByCardIdAndPeriodTypeAndPeriodStart(payment.getCardId(), period, start)
-                        .orElseThrow();
-                usage.capture(amount, NOW);
-            }
-        });
+        var source = sources.findById(account).orElseThrow();
+        assertThat(source.getBookedBalance()).isEqualByComparingTo("400");
+        assertThat(source.getReservedAmount()).isZero();
+        assertThat(source.getAvailableBalance()).isEqualByComparingTo("400");
+        var payment = payments.findByTransactionId(id).orElseThrow();
+        assertThat(reservations.findByPaymentTransactionId(payment.getId()).orElseThrow().getStatus().name())
+                .isEqualTo("CAPTURED");
+        assertThat(jdbc.queryForList("SELECT id FROM ledger_entries WHERE transaction_id=? AND entry_type='CAPTURE'",
+                UUID.class, id)).containsExactly(payment.getCaptureLedgerEntryId());
+        for (var period : LimitPeriod.values()) {
+            var start = new PaymentBusinessCalendar("UTC", "00:00").window(period, NOW).start();
+            var usage = usages.findByCardIdAndPeriodTypeAndPeriodStart(payment.getCardId(), period, start).orElseThrow();
+            assertThat(usage.getReservedAmount()).isZero();
+            assertThat(usage.getCapturedAmount()).isEqualByComparingTo("600");
+        }
+        assertThatThrownBy(() -> captures.capture(id, new CaptureRequest("changed", 60000, "MAD"),
+                "test-switch", "capture-key-" + id, new PaymentBusinessCalendar("UTC", "00:00")))
+                .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+    }
+
+    @Test
+    void captureRollbackRestoresHoldLedgerAndReplayKey() {
+        var account = fundedCard();
+        String id = "rollback-capture";
+        authorize(id, PaymentChannel.TERMINAL);
+        var calendar = new PaymentBusinessCalendar("UTC", "00:00");
+        assertThatThrownBy(() -> captures.capture(id, new CaptureRequest("capture-" + id, 60000, "MAD"),
+                "test-switch", "capture-key-" + id, (period, time) -> calendar.window(period, time.minusSeconds(86400))))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Missing reserved limit usage");
+        assertThat(sources.findById(account).orElseThrow().getBookedBalance()).isEqualByComparingTo("1000");
+        assertThat(payments.findByTransactionId(id).orElseThrow().isAuthorized()).isTrue();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ledger_entries WHERE transaction_id=?", Long.class, id))
+                .isZero();
+        assertThat(capture(id).status()).isEqualTo(PaymentStatus.CAPTUREE);
+    }
+
+    @Test
+    void rejectsPartialWrongCurrencyPendingAndCancelledCapture() {
+        var account = fundedCard();
+        String id = "reject-capture";
+        authorize(id, PaymentChannel.TERMINAL);
+        for (var input : java.util.List.of(new CaptureRequest("partial", 59999, "MAD"),
+                new CaptureRequest("currency", 60000, "EUR"))) {
+            assertThatThrownBy(() -> captures.capture(id, input, "test-switch", "capture-key-" + id,
+                    new PaymentBusinessCalendar("UTC", "00:00"))).isInstanceOf(PaymentCaptureService.Conflict.class);
+        }
+        assertThat(available(account)).isEqualByComparingTo("400");
+        cancel(id);
+        assertThatThrownBy(() -> capture(id)).isInstanceOf(PaymentCaptureService.Conflict.class);
+        authorize("pending-capture", PaymentChannel.ONLINE);
+        assertThatThrownBy(() -> capture("pending-capture")).isInstanceOf(PaymentCaptureService.Conflict.class);
+        assertThat(available(account)).isEqualByComparingTo("1000");
     }
 
     @Test
@@ -414,7 +503,7 @@ class PaymentTransactionPostgresTests {
     void releasedReservationDoesNotConsumeSingleUseCard() {
         UUID account = fundedCard(new BigDecimal("800"), true, null, NOW.plusSeconds(60));
         authorize("single-cancel", PaymentChannel.TERMINAL);
-        settleVirtual(account, "single-cancel", false);
+        cancel("single-cancel");
         assertThat(cardStatus(account)).isEqualTo("ACTIVE");
         assertThat(available(account)).isEqualByComparingTo("1000");
         assertThat(authorize("single-new", PaymentChannel.TERMINAL).status()).isEqualTo(PaymentStatus.AUTORISEE);
@@ -455,7 +544,7 @@ class PaymentTransactionPostgresTests {
         authorize("multi-cancel", PaymentChannel.TERMINAL);
         var cardId = payments.findByTransactionId("multi-cancel").orElseThrow().getCardId();
         assertThat(payments.committedVirtualBudget(cardId)).isEqualByComparingTo("600");
-        settleVirtual(account, "multi-cancel", false);
+        cancel("multi-cancel");
         assertThat(payments.committedVirtualBudget(cardId)).isZero();
         assertThatThrownBy(() -> authorize("over-restored", PaymentChannel.TERMINAL, 80001, "over-restored-key"))
                 .isInstanceOf(UnsupportedOperationException.class);
@@ -484,7 +573,7 @@ class PaymentTransactionPostgresTests {
         UUID account = fundedCard(new BigDecimal("800"), false, null, NOW.plusSeconds(60));
         String id = "multi-capture";
         authorize(id, PaymentChannel.TERMINAL);
-        settleVirtual(account, id, true);
+        capture(id);
         var cardId = payments.findByTransactionId(id).orElseThrow().getCardId();
         assertThat(payments.committedVirtualBudget(cardId)).isEqualByComparingTo("600");
         recordRefund(account, id, "credit-first", "150", false);
@@ -504,7 +593,7 @@ class PaymentTransactionPostgresTests {
     void refundDoesNotReactivateUsedCard() {
         UUID account = fundedCard(new BigDecimal("800"), true, null, NOW.plusSeconds(60));
         authorize("used-refund", PaymentChannel.TERMINAL);
-        settleVirtual(account, "used-refund", true);
+        capture("used-refund");
         recordRefund(account, "used-refund", "credit-used", "600", true);
         assertThat(cardStatus(account)).isEqualTo("USED");
         assertThatThrownBy(() -> authorize("reuse-after-refund", PaymentChannel.TERMINAL))

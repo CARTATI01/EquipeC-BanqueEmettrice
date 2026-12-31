@@ -73,7 +73,7 @@ public class PaymentAuthorizationController {
         }
     }
 
-    private static SwitchPrincipal switchCaller(Authentication authentication) {
+    static SwitchPrincipal switchCaller(Authentication authentication) {
         if (authentication == null || !authentication.isAuthenticated()
                 || !(authentication.getPrincipal() instanceof SwitchPrincipal caller)
                 || caller.serviceId() == null || caller.serviceId().isBlank()) {
@@ -82,7 +82,7 @@ public class PaymentAuthorizationController {
         return caller;
     }
 
-    private static String requestKey(HttpHeaders headers) {
+    static String requestKey(HttpHeaders headers) {
         String key = required(headers, "Idempotency-Key");
         required(headers, "X-Correlation-ID");
         if (key.length() < 16 || key.length() > 128) {

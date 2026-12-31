@@ -38,6 +38,7 @@ import org.springframework.test.web.servlet.MockMvc;
 class PaymentAuthorizationSecurityTests extends IsolatedH2IntegrationTest {
     @Autowired private MockMvc mvc;
     @MockitoBean private PaymentAuthorizationService service;
+    @MockitoBean private ma.cartati.issuer.payment.service.PaymentCaptureService captures;
     private static final String KEY = UUID.randomUUID().toString() + UUID.randomUUID();
 
     @DynamicPropertySource
@@ -57,6 +58,26 @@ class PaymentAuthorizationSecurityTests extends IsolatedH2IntegrationTest {
         var token = new SignedJWT(new JWSHeader(algorithm), claims.build());
         token.sign(new MACSigner(key));
         return "Bearer " + token.serialize();
+    }
+
+    @Test
+    void authenticatedSwitchCanCaptureWithRequiredHeaders() throws Exception {
+        String path = "/api/transactions/test-tx/capture";
+        String body = """
+                {"operationId":"capture-1","amount":100,"currency":"MAD"}
+                """;
+        var token = bearer(claims(), JWSAlgorithm.HS256, KEY);
+        when(captures.capture(eq("test-tx"), any(), eq("transaction-routing-service"), eq("request-00000001"), any()))
+                .thenReturn(new DecisionResponse("test-tx", PaymentStatus.CAPTUREE, null, "test-code"));
+        assertThat(mvc.perform(post(path).contentType("application/json").content(body))
+                .andReturn().getResponse().getStatus()).isEqualTo(401);
+        assertThat(mvc.perform(post(path).contentType("application/json").content(body).header("Authorization", token))
+                .andReturn().getResponse().getStatus()).isEqualTo(400);
+        var result = mvc.perform(post(path).contentType("application/json").content(body).header("Authorization", token)
+                .header("X-Correlation-ID", "test-correlation").header("Idempotency-Key", "request-00000001"))
+                .andReturn().getResponse();
+        assertThat(result.getStatus()).isEqualTo(200);
+        assertThat(result.getContentAsString()).contains("CAPTUREE", "test-tx");
     }
 
     @Test
