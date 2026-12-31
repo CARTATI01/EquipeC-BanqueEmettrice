@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class PaymentTransactionTests {
     private static final Instant NOW = Instant.parse("2026-12-30T10:00:00Z");
@@ -31,6 +32,20 @@ class PaymentTransactionTests {
         assertThat(payment.getCardId()).isEqualTo(card.getId());
         assertThat(payment.getFundingSourceId()).isEqualTo(card.getFundingSourceId());
         assertThatIllegalStateException().isThrownBy(() -> payment.associateCard(card));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = PaymentDecisionReason.class, mode = EnumSource.Mode.EXCLUDE,
+            names = {"OTP_REQUIRED", "ISSUER_TIMEOUT", "MERCHANT_CANCELLATION"})
+    void refusalIsFinalAndCannotCreateAReservation(PaymentDecisionReason reason) {
+        identify();
+        payment.refuse(reason);
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.REFUSEE);
+        assertThat(payment.getDecisionReason()).isEqualTo(reason);
+        assertThat(payment.getAuthorizationCode()).isNull();
+        assertThatIllegalStateException().isThrownBy(() -> new FundReservation(payment, null));
+        assertThatIllegalStateException().isThrownBy(() -> payment.markCancelled(
+                PaymentDecisionReason.ISSUER_TIMEOUT, NOW));
     }
 
     @ParameterizedTest
@@ -109,6 +124,27 @@ class PaymentTransactionTests {
         assertThat(payment.getDecisionReason()).isEqualTo(PaymentDecisionReason.MERCHANT_CANCELLATION);
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.ANNULEE);
         assertThatIllegalStateException().isThrownBy(() -> payment.markCaptured(null));
+    }
+
+    @Test
+    void partialAndFinalRefundsKeepTheOriginalCaptureReference() {
+        identify();
+        payment.authorize("test-code", NOW);
+        var source = payment.getFundingSourceId();
+        var debit = capture(source, payment.getTransactionId(), AMOUNT, NOW);
+        payment.markCaptured(debit);
+        var first = new Refund(payment, new LedgerEntry(source, "credit-one", payment.getTransactionId(),
+                new BigDecimal("4.25"), "MAD", LedgerDirection.CREDIT, LedgerEntryType.REFUND, debit.getId(), NOW));
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.CAPTUREE);
+        assertThat(first.getPaymentTransactionId()).isEqualTo(payment.getId());
+        assertThatIllegalArgumentException().isThrownBy(() -> new Refund(payment,
+                new LedgerEntry(source, "wrong-credit", payment.getTransactionId(), BigDecimal.ONE, "MAD",
+                        LedgerDirection.CREDIT, LedgerEntryType.REFUND, UUID.randomUUID(), NOW)));
+        var last = new Refund(payment, new LedgerEntry(source, "credit-two", payment.getTransactionId(),
+                new BigDecimal("6.00"), "MAD", LedgerDirection.CREDIT, LedgerEntryType.REFUND, debit.getId(), NOW));
+        payment.markFullyRefunded(first.getAmount().add(last.getAmount()));
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.REMBOURSEE);
+        assertThat(payment.getCaptureLedgerEntryId()).isEqualTo(debit.getId());
     }
 
     @Test

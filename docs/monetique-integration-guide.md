@@ -114,14 +114,42 @@ Proposition de rotation à valider. Pour une activation à l'instant UTC
 échéances restent explicites et aucun délai de rotation automatique n'est
 appliqué par le service.
 
-Le contrôleur préparé pour `GET /api/card-encryption-keys/current`
-est désactivé par défaut via `issuer.card.jwe.publication-enabled` et
-reste refusé par Spring Security tant que l'autorisation B–C est absente.
-Il projette uniquement le JWK RSA public et son kid. Aucune route
-d'autorisation de paiement n'est ouverte par cet adaptateur. Avant
+Le contrôleur de `GET /api/card-encryption-keys/current` est désactivé par
+défaut. Sa publication exige que `issuer.card.jwe.enabled` et
+`issuer.card.jwe.publication-enabled` soient tous deux à `true`.
+Spring Security exige un JWT de service avec le rôle du Switch.
+Le contrôleur renvoie uniquement le JWK RSA public et son `kid`. Avant
 raccordement, convenir aussi du lien entre l'enveloppe et le contexte
 transactionnel, du comportement en cas de rechiffrement lors d'une reprise
 et du mapping des refus vers A.
+
+### CFL-74 — Couverture du contrat externe 0.2.1-draft
+
+Le [brouillon B–C](../contracts/equipe-c-external-openapi-0.2.1-draft.yaml)
+décrit huit opérations. En plus de la publication conditionnelle de la clé,
+Issuer Core implémente les cinq opérations de paiement suivantes.
+
+| Méthode et chemin | Fonction |
+|---|---|
+| POST /api/authorizations | Demander une autorisation |
+| POST /api/authorizations/{transactionId}/otp | Vérifier le code de paiement |
+| POST /api/transactions/{transactionId}/capture | Capturer le paiement |
+| POST /api/transactions/{transactionId}/reversal | Annuler le paiement |
+| POST /api/transactions/{transactionId}/refunds | Rembourser tout ou partie du paiement |
+
+Deux opérations du brouillon restent sans contrôleur dans le dépôt C.
+
+- **GET /api/transactions/{transactionId}** doit restituer l’état courant.
+  La consultation ne remplace pas l’annulation prévue après un timeout.
+  B et C doivent convenir de la réponse lorsqu'une annulation précède
+  l’autorisation et que le montant est inconnu.
+- **POST /api/compensation/files** prévoit des lignes CAPTURE et REFUND.
+  Le brouillon prévoit le même reçu pour un même `fileId` et un contenu
+  identique, et un conflit si le contenu change. B et C doivent valider le
+  format, la date métier, l’heure de clôture et le fuseau de calcul.
+
+Les tests locaux utilisent des exemples du brouillon et des jetons de test.
+La validation avec le Switch de l’équipe B reste à réaliser.
 
 ### Persistance et rotation du PAN
 

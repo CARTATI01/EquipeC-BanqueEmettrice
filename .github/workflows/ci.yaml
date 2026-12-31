@@ -22,9 +22,44 @@ jobs:
     name: Maven CI
     uses: CARTATI01/Template-contract/.github/workflows/maven-ci.yml@main
 
+  issuer-tests:
+    name: Issuer Core - contrats et intégration PostgreSQL
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Vérifier Docker et le contrat de paiement
+        run: |
+          docker info --format '{{.ServerVersion}}'
+          test -s contracts/equipe-c-external-openapi-0.2.1-draft.yaml
+      - name: Exécuter les tests unitaires et d’intégration
+        run: >-
+          mvn -B -pl issuer-core-service -Dapi.version=1.44
+          -Dcfl33.postgres.tests=true -Dcfl77.mailpit.tests=true
+          -DfailIfNoTests=true test
+      - name: Vérifier que les suites obligatoires ont été exécutées
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          reports = Path("issuer-core-service/target/surefire-reports")
+          for suite in ("repository.PaymentTransactionPostgresTests", "controller.PaymentAuthorizationSecurityTests",
+                        "service.PaymentMailpitTests", "service.PaymentOtpServiceTests"):
+              xml = reports / f"TEST-ma.cartati.issuer.payment.{suite}.xml"
+              root = ElementTree.parse(xml).getroot()
+              if int(root.attrib["tests"]) == 0 or any(int(root.attrib[k]) for k in ("skipped", "errors", "failures")):
+                  raise SystemExit(f"Suite absente, incomplète ou en échec : {suite}")
+          PY
+
   docker:
     name: Docker - ${{ matrix.service }}
-    needs: maven
+    needs: [maven, issuer-tests]
     strategy:
       fail-fast: false
       matrix:
@@ -38,13 +73,13 @@ jobs:
 
   build-and-test:
     name: Build and Test
-    needs: [maven, docker]
+    needs: [maven, issuer-tests, docker]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Validation globale
         run: |
-          if [ "${{ needs.maven.result }}" != "success" ] || [ "${{ needs.docker.result }}" != "success" ]; then
+          if [ "${{ needs.maven.result }}" != "success" ] || [ "${{ needs.issuer-tests.result }}" != "success" ] || [ "${{ needs.docker.result }}" != "success" ]; then
             echo "Pipeline en echec"
             exit 1
           fi

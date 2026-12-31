@@ -11,6 +11,15 @@ import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.crypto.MACSigner;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.dataformat.yaml.YAMLMapper;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.stream.StreamSupport;
+import ma.cartati.issuer.payment.enums.PaymentDecisionReason;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import java.time.Instant;
 import java.util.Date;
 import java.util.UUID;
@@ -40,6 +49,7 @@ class PaymentAuthorizationSecurityTests extends IsolatedH2IntegrationTest {
     @MockitoBean private PaymentAuthorizationService service;
     @MockitoBean private ma.cartati.issuer.payment.service.PaymentCaptureService captures;
     @MockitoBean private ma.cartati.issuer.payment.service.PaymentRefundService refunds;
+    @MockitoBean private ma.cartati.issuer.payment.service.PaymentReversalService reversals;
     private static final String KEY = UUID.randomUUID().toString() + UUID.randomUUID();
 
     @DynamicPropertySource
@@ -59,6 +69,82 @@ class PaymentAuthorizationSecurityTests extends IsolatedH2IntegrationTest {
         var token = new SignedJWT(new JWSHeader(algorithm), claims.build());
         token.sign(new MACSigner(key));
         return "Bearer " + token.serialize();
+    }
+
+    @Test
+    void contractCoversAllIssuerDecisions() throws Exception {
+        var decision = contract().at("/components/schemas/Decision");
+        assertThat(strings(decision.path("required"))).containsExactlyInAnyOrder("transactionId", "status");
+        assertThat(strings(decision.at("/properties/status/enum")))
+                .containsExactlyInAnyOrderElementsOf(java.util.Arrays.stream(PaymentStatus.values()).map(Enum::name).toList());
+        assertThat(strings(decision.at("/properties/reason/enum")))
+                .containsAll(java.util.Arrays.stream(PaymentDecisionReason.values()).map(Enum::name).toList());
+    }
+
+    private static JsonNode contract() throws Exception {
+        Path module = Path.of(System.getProperty("basedir", ".")).toAbsolutePath().normalize();
+        Path directory = java.nio.file.Files.isDirectory(module.resolve("contracts")) ? module : module.getParent();
+        Path yaml = directory.resolve("contracts/equipe-c-external-openapi-0.2.1-draft.yaml");
+        assertThat(yaml).isRegularFile();
+        return new YAMLMapper().readTree(yaml.toFile());
+    }
+
+    private static List<String> strings(JsonNode array) {
+        return StreamSupport.stream(array.spliterator(), false).map(JsonNode::asText).toList();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "/api/authorizations,Authorization,AUTORISEE",
+        "/api/authorizations/{transactionId}/otp,Otp,AUTORISEE",
+        "/api/transactions/{transactionId}/capture,Capture,CAPTUREE",
+        "/api/transactions/{transactionId}/reversal,Reversal,ANNULEE",
+        "/api/transactions/{transactionId}/refunds,Refund,REMBOURSEE"
+    })
+    void signedSwitchExamplesMatchIssuerContract(String path, String schema, PaymentStatus expected) throws Exception {
+        var spec = contract();
+        var operation = spec.path("paths").path(path).path("post");
+        var payload = operation.at("/requestBody/content/application~1json");
+        assertThat(payload.at("/schema/$ref").asText()).isEqualTo("#/components/schemas/" + schema);
+        assertThat(operation.at("/security/0/IssuerbearerAuth").isArray()).isTrue();
+        assertThat(operation.at("/responses/200/content/application~1json/schema/$ref").asText())
+                .isEqualTo("#/components/schemas/Decision");
+        var body = payload.required("example");
+        var requestSchema = spec.at("/components/schemas/" + schema);
+        for (String field : strings(requestSchema.path("required"))) {
+            assertThat(body.hasNonNull(field)).as("required field %s", field).isTrue();
+        }
+        String id = body.path("transactionId").asText("TXN-2026-000001");
+        String actor = "transaction-routing-service";
+        String key = "switch-contract-" + schema;
+        var decision = new DecisionResponse(id, expected,
+                expected == PaymentStatus.ANNULEE ? PaymentDecisionReason.ISSUER_TIMEOUT : null, null);
+        switch (schema) {
+            case "Authorization" -> when(service.authorize(argThat(r -> r.transactionId().equals(id)
+                    && r.amount() == body.get("amount").longValue()), eq(actor), eq(key), any())).thenReturn(decision);
+            case "Otp" -> when(service.confirmOtp(eq(id), any(), eq(actor), eq(key), any())).thenReturn(decision);
+            case "Capture" -> when(captures.capture(eq(id), argThat(r -> r.operationId().equals(body.get("operationId").asText())
+                    && r.amount() == body.get("amount").longValue()), eq(actor), eq(key), any())).thenReturn(decision);
+            case "Reversal" -> when(reversals.reverse(eq(id), argThat(r -> r.operationId().equals(body.get("operationId").asText())
+                    && r.reason().name().equals(body.get("reason").asText())), eq(actor), eq(key), any())).thenReturn(decision);
+            case "Refund" -> when(refunds.refund(eq(id), argThat(r -> r.refundId().equals(body.get("refundId").asText())
+                    && r.amount() == body.get("amount").longValue()), eq(actor), eq(key))).thenReturn(decision);
+            default -> throw new AssertionError("Unexpected operation");
+        }
+        String uri = path.replace("{transactionId}", id);
+        var response = mvc.perform(post(uri).contentType("application/json").content(body.toString())
+                .header("Authorization", bearer(claims(), JWSAlgorithm.HS256, KEY))
+                .header("X-Correlation-ID", "contract-test").header("Idempotency-Key", key))
+                .andReturn().getResponse();
+        assertThat(response.getStatus()).isEqualTo(200);
+        var json = new ObjectMapper().readTree(response.getContentAsByteArray());
+        assertThat(json.path("transactionId").asText()).isEqualTo(id);
+        assertThat(json.path("status").asText()).isEqualTo(expected.name());
+        var fields = spec.at("/components/schemas/Decision/properties");
+        json.fieldNames().forEachRemaining(field -> assertThat(fields.has(field)).isTrue());
+        if (decision.reason() != null) {
+            assertThat(json.path("reason").asText()).isEqualTo(decision.reason().name());
+        }
     }
 
     @Test

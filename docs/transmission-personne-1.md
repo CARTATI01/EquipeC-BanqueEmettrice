@@ -105,7 +105,7 @@ réservent une part au raccordement ou à l'essai de bout en bout.
 | GET /api/cards/{id}/limits | Contrat présent, lecture des consommations dépend de LimitUsage |
 | PUT /api/cards/{id}/limits | Brouillon contradictoire avec l'immuabilité des plafonds |
 | GET /api/cards/{id}/operations, /api/transactions/me | Moteur monétique à raccorder |
-| GET /api/card-encryption-keys/current | Contrôleur préparé, exposition B–C refusée |
+| GET /api/card-encryption-keys/current | Publication désactivée par défaut, JWT du Switch requis. Voir le [guide d’intégration](monetique-integration-guide.md). |
 | GET /api/audit/events, /api/audit/events/{id} | ADMIN, lecture seule, no-store |
 | GET /actuator/health | Sonde |
 | GET /swagger-ui.html, /swagger-ui/**, /v3/api-docs, /v3/api-docs.yaml, /v3/api-docs/swagger-config | Profil swagger |
