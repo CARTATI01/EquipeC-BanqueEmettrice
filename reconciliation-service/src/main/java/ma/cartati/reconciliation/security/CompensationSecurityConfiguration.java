@@ -5,6 +5,8 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.util.Collections;
 import java.util.regex.Pattern;
 import ma.cartati.reconciliation.compensation.controller.CompensationImportController;
+import ma.cartati.reconciliation.integration.client.BatchAdminUserService;
+import ma.cartati.reconciliation.reconciliation.controller.ReconciliationBatchController;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
@@ -17,11 +19,15 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 @Configuration(proxyBeanMethods = false)
 public class CompensationSecurityConfiguration implements WebMvcConfigurer {
+    public static final String BATCH_ACTOR = "reconciliation.adminId";
     private static final Pattern BEARER = Pattern.compile("(?i:Bearer) +([A-Za-z0-9._~+/\\-]+=*)");
     private final ObjectProvider<CompensationSwitchAuthenticator> authenticator;
+    private final ObjectProvider<BatchAdminUserService> users;
 
-    public CompensationSecurityConfiguration(ObjectProvider<CompensationSwitchAuthenticator> authenticator) {
+    public CompensationSecurityConfiguration(ObjectProvider<CompensationSwitchAuthenticator> authenticator,
+            ObjectProvider<BatchAdminUserService> users) {
         this.authenticator = authenticator;
+        this.users = users;
     }
 
     @Override
@@ -29,16 +35,24 @@ public class CompensationSecurityConfiguration implements WebMvcConfigurer {
         registry.addInterceptor(new HandlerInterceptor() {
             @Override
             public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
-                if (handler instanceof HandlerMethod method
-                        && CompensationImportController.class.isAssignableFrom(method.getBeanType())) {
-                    authorize(request);
+                if (handler instanceof HandlerMethod method) {
+                    if (CompensationImportController.class.isAssignableFrom(method.getBeanType())) {
+                        authorize(bearer(request));
+                    } else if (ReconciliationBatchController.class.isAssignableFrom(method.getBeanType())) {
+                        var token = bearer(request);
+                        var client = users.getIfUnique();
+                        if (client == null) {
+                            throw new Unavailable();
+                        }
+                        request.setAttribute(BATCH_ACTOR, client.requireAdmin(token));
+                    }
                 }
                 return true;
             }
         });
     }
 
-    private void authorize(HttpServletRequest request) {
+    private String bearer(HttpServletRequest request) {
         var values = Collections.list(request.getHeaders(HttpHeaders.AUTHORIZATION));
         if (values.size() != 1) {
             throw new Unauthenticated();
@@ -47,10 +61,14 @@ public class CompensationSecurityConfiguration implements WebMvcConfigurer {
         if (!matcher.matches()) {
             throw new Unauthenticated();
         }
+        return matcher.group(1);
+    }
+
+    private void authorize(String bearer) {
         CompensationSwitchAuthenticator.Result result;
         try {
             var adapter = authenticator.getIfAvailable();
-            result = adapter == null ? null : adapter.authenticate(matcher.group(1));
+            result = adapter == null ? null : adapter.authenticate(bearer);
         } catch (RuntimeException failure) {
             throw new Unavailable();
         }

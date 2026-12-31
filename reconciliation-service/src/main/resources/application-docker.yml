@@ -13,3 +13,7 @@ spring:
     url: ${SPRING_DATASOURCE_URL}
     user: ${SPRING_FLYWAY_USER}
     password: ${SPRING_FLYWAY_PASSWORD}
+
+reconciliation:
+  user-service:
+    base-url: ${USER_SERVICE_BASE_URL:http://user-service:8081}

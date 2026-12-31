@@ -10,14 +10,14 @@ aux tests désignent les classes de test du dépôt.
 | --- | --- | --- |
 | C-REC-01 | Le Switch fournit le fichier journalier. Le fichier garde son `fileId` unique, sa date métier et toutes les lignes CAPTURE et REFUND dans leur ordre d'arrivée. Les doublons restent disponibles pour le moteur. | Réception HTTP et rejeu implémentés. L'adaptateur d'authentification interservices reste en attente. |
 | C-REC-02 | Les montants contractuels utilisent les centimes int64. La conversion BigDecimal du domaine est exacte. Le contenu importé est immuable et les lignes partielles sont refusées au commit PostgreSQL. | Implémentée. Voir `ReconciliationPostgresTests`. |
-| C-REC-03 | Les statuts du fichier et du batch sont distincts. Chaque relance possède sa propre exécution et conserve l'historique. Les transitions gardent une chronologie UTC. | Modèle implémenté. Orchestration et droits à valider. |
-| C-REC-04 | La clôture UTC est configurable et vaut 00:00 par défaut. Le délai de grâce est configurable. | Configuration disponible. Ordonnancement et traitement des opérations tardives en attente. |
+| C-REC-03 | Les statuts du fichier et du batch sont distincts. Un ADMIN authentifié lance uniquement un fichier VALIDATED. Un fichier a au plus un batch actif. Une relance explicite après terminaison conserve l'historique. | Orchestration manuelle et idempotence implémentées. Le moteur et la validation d'intégrité effective restent à raccorder. |
+| C-REC-04 | La clôture UTC est configurable et vaut 00:00 par défaut. Le délai de grâce est configurable. Le créneau automatique proposé est 00:05 UTC. | Paramètres disponibles, déclenchement désactivé. Traitement des opérations tardives en attente. |
 
 La simulation accepte les fichiers vides. L'import atomique mémorise
 le reçu initial `RECEIVED` et refuse une reprise divergente en 409.
 Le checksum de transport, la signature HMAC et le Bearer interservices
-partagé restent des propositions du Switch. La route refuse l'accès sans
-adaptateur d'authentification approuvé. Voir le
+partagé restent à valider avec le Switch. L'adaptateur HS256 est
+désactivé par défaut et la route reste fermée sans cette configuration. Voir le
 [guide et le diagramme des fondations](reconciliation-foundations.md).
 
 ## Exigences communes du cahier des charges

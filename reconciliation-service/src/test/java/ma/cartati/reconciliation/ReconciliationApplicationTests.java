@@ -15,6 +15,10 @@ import org.springframework.test.context.ActiveProfiles;
 @ActiveProfiles({"test", "swagger"})
 class ReconciliationApplicationTests {
     @Autowired MockMvc mvc;
+    @Autowired ma.cartati.reconciliation.compensation.repository.CompensationFileRepository files;
+    @Autowired ma.cartati.reconciliation.reconciliation.service.ReconciliationBatchService batches;
+    @Autowired org.springframework.transaction.PlatformTransactionManager transactions;
+    @Autowired org.springframework.jdbc.core.JdbcTemplate jdbc;
 
     @Test
     void contextLoads() {
@@ -35,6 +39,25 @@ class ReconciliationApplicationTests {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.paths['/api/compensation/files'].post.responses['201']").exists())
                 .andExpect(jsonPath("$.paths['/api/compensation/files'].post.responses['409']").exists())
+                .andExpect(jsonPath("$.paths['/api/reconciliation/batches'].post.responses['202']").exists())
+                .andExpect(jsonPath("$.paths['/api/reconciliation/batches/{id}'].get.responses['200']").exists())
                 .andExpect(jsonPath("$.components.securitySchemes.switchBearer.scheme").value("bearer"));
+    }
+
+    @Test
+    void rejectsUnauthenticatedReadsAndDoesNotCreateABatchWithoutAnEngine() throws Exception {
+        mvc.perform(get("/api/reconciliation/batches/" + java.util.UUID.randomUUID()))
+                .andExpect(status().isUnauthorized());
+        var file = files.save(new ma.cartati.reconciliation.compensation.entity.CompensationFile(
+                "no-engine", java.time.LocalDate.of(2026, 12, 30), java.util.List.of(), java.time.Instant.now()));
+        new org.springframework.transaction.support.TransactionTemplate(transactions).executeWithoutResult(tx ->
+                files.findByFileId(file.getFileId()).orElseThrow().validate());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                batches.launch(java.util.UUID.randomUUID(), "without-engine-key", file.getFileId()))
+                .isInstanceOfSatisfying(ma.cartati.reconciliation.reconciliation.service.BatchRejected.class,
+                        failure -> org.assertj.core.api.Assertions.assertThat(failure.code().name())
+                                .isEqualTo("RECONCILIATION_ENGINE_UNAVAILABLE"));
+        org.assertj.core.api.Assertions.assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM reconciliation_batches WHERE file_pk = ?", Integer.class, file.getId())).isZero();
     }
 }

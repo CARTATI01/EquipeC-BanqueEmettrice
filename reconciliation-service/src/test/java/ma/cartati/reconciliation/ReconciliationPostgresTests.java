@@ -64,6 +64,8 @@ class ReconciliationPostgresTests {
     @Autowired MockMvc mvc;
     @MockitoBean CompensationSwitchAuthenticator switchAuthenticator;
     @MockitoSpyBean CompensationImportKeyRepository importKeys;
+    @MockitoBean ma.cartati.reconciliation.integration.client.BatchAdminUserService batchAdmins;
+    @MockitoBean ma.cartati.reconciliation.reconciliation.service.ReconciliationBatchEngine batchEngine;
 
     @DynamicPropertySource
     static void postgres(DynamicPropertyRegistry properties) throws Exception {
@@ -110,21 +112,17 @@ class ReconciliationPostgresTests {
     void retainsEachAttemptAndOnlyUpdatesLifecycleMetadata() {
         var file = files.save(new CompensationFile("history", DAY, List.of(entry(BigDecimal.ZERO)), NOW));
         var tx = new TransactionTemplate(transactions);
-        var ids = tx.execute(status -> {
+        var first = tx.execute(status -> {
             var stored = files.findByFileId(file.getFileId()).orElseThrow();
             stored.validate();
-            var first = batches.save(new ReconciliationBatch(stored, NOW));
-            var second = batches.save(new ReconciliationBatch(stored, NOW.plusSeconds(3)));
-            return List.of(first.getId(), second.getId());
+            return batches.save(new ReconciliationBatch(stored, NOW)).getId();
         });
-        tx.executeWithoutResult(status -> {
-            batches.findById(ids.get(0)).orElseThrow().start(NOW.plusSeconds(1));
-            batches.findById(ids.get(1)).orElseThrow().start(NOW.plusSeconds(4));
-        });
-        tx.executeWithoutResult(status -> {
-            batches.findById(ids.get(0)).orElseThrow().fail(NOW.plusSeconds(2));
-            batches.findById(ids.get(1)).orElseThrow().complete(NOW.plusSeconds(5));
-        });
+        tx.executeWithoutResult(status -> batches.findById(first).orElseThrow().start(NOW.plusSeconds(1)));
+        tx.executeWithoutResult(status -> batches.findById(first).orElseThrow().fail(NOW.plusSeconds(2)));
+        var second = tx.execute(status -> batches.save(new ReconciliationBatch(
+                files.findByFileId(file.getFileId()).orElseThrow(), NOW.plusSeconds(3))).getId());
+        tx.executeWithoutResult(status -> batches.findById(second).orElseThrow().start(NOW.plusSeconds(4)));
+        tx.executeWithoutResult(status -> batches.findById(second).orElseThrow().complete(NOW.plusSeconds(5)));
         assertThat(batches.findByFile_FileIdOrderByCreatedAtDescIdDesc(file.getFileId(), PageRequest.of(0, 5)))
                 .extracting(ReconciliationBatch::getStatus)
                 .containsExactly(ReconciliationBatchStatus.COMPLETED, ReconciliationBatchStatus.FAILED);
@@ -134,8 +132,89 @@ class ReconciliationPostgresTests {
                 .isInstanceOf(DataAccessException.class);
         assertThatThrownBy(() -> jdbc.update("DELETE FROM reconciliation_batches WHERE file_pk = ?", file.getId()))
                 .isInstanceOf(DataAccessException.class);
-        assertThatThrownBy(() -> jdbc.update("UPDATE reconciliation_batches SET status = 'FAILED' WHERE id = ?", ids.get(1)))
+        assertThatThrownBy(() -> jdbc.update("UPDATE reconciliation_batches SET status = 'FAILED' WHERE id = ?", second))
                 .isInstanceOf(DataAccessException.class);
+    }
+
+    @Test
+    void adminLaunchIsAtomicIdempotentAndExclusiveWhileTheEngineRuns() throws Exception {
+        UUID admin = UUID.randomUUID();
+        when(batchAdmins.requireAdmin("fictional-admin")).thenReturn(admin);
+        doThrow(new ma.cartati.reconciliation.security.CompensationSecurityConfiguration.Forbidden())
+                .when(batchAdmins).requireAdmin("fictional-client");
+        String fileId = "batch-launch";
+        var file = files.save(new CompensationFile(fileId, DAY, List.of(), NOW));
+        var request = batchRequest(fileId, "batch-primary-key");
+        mvc.perform(request).andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("COMPENSATION_FILE_NOT_VALIDATED"));
+        mvc.perform(post("/api/reconciliation/batches").header("Authorization", "Bearer fictional-client")
+                .contentType("application/json").content("{\"fileId\":\"batch-launch\"}")).andExpect(status().isForbidden());
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> files.findByFileId(fileId).orElseThrow().validate());
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        doAnswer(call -> {
+            entered.countDown();
+            if (!release.await(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Fixture timed out");
+            }
+            return null;
+        }).when(batchEngine).execute(any());
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        UUID batchId;
+        try {
+            var result = mvc.perform(request).andExpect(status().isAccepted())
+                    .andExpect(jsonPath("$.status").value("PENDING")).andReturn();
+            batchId = UUID.fromString(mapper.readTree(result.getResponse().getContentAsByteArray()).get("batchId").asText());
+            assertThat(entered.await(15, TimeUnit.SECONDS)).isTrue();
+            try (var worker = Executors.newSingleThreadExecutor()) {
+                var other = worker.submit(() -> mvc.perform(batchRequest(fileId, "batch-secondary-key"))
+                        .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("ACTIVE_BATCH_EXISTS")));
+                other.get(15, TimeUnit.SECONDS);
+            }
+            mvc.perform(batchRequest(fileId, "batch-primary-key")).andExpect(status().isAccepted())
+                    .andExpect(jsonPath("$.batchId").value(batchId.toString()));
+            mvc.perform(batchRequest("other-file", "batch-primary-key")).andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("IDEMPOTENCY_CONFLICT"));
+            assertThatThrownBy(() -> jdbc.update("""
+                    INSERT INTO reconciliation_batches(id,file_pk,created_at,status,version)
+                    VALUES(?,?,CURRENT_TIMESTAMP,'PENDING',0)
+                    """, UUID.randomUUID(), file.getId())).isInstanceOf(DataAccessException.class);
+        } finally {
+            release.countDown();
+        }
+        awaitBatch(batchId, ReconciliationBatchStatus.COMPLETED);
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(
+                        "/api/reconciliation/batches/" + batchId).header("Authorization", "Bearer fictional-admin"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("COMPLETED"));
+        verify(batchEngine, times(1)).execute(any());
+    }
+
+    @Test
+    void engineFailureLeavesAnExplicitFailedExecution() throws Exception {
+        when(batchAdmins.requireAdmin("fictional-admin")).thenReturn(UUID.randomUUID());
+        String fileId = "batch-failure";
+        files.save(new CompensationFile(fileId, DAY, List.of(), NOW));
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> files.findByFileId(fileId).orElseThrow().validate());
+        doThrow(new IllegalStateException("fictional engine failure")).when(batchEngine).execute(any());
+        var result = mvc.perform(batchRequest(fileId, "batch-failure-key")).andExpect(status().isAccepted()).andReturn();
+        var id = new com.fasterxml.jackson.databind.ObjectMapper().readTree(result.getResponse().getContentAsByteArray())
+                .get("batchId").asText();
+        awaitBatch(UUID.fromString(id), ReconciliationBatchStatus.FAILED);
+    }
+
+    private void awaitBatch(UUID id, ReconciliationBatchStatus expected) throws InterruptedException {
+        for (int retry = 0; retry < 150; retry++) {
+            if (batches.findById(id).orElseThrow().getStatus() == expected) {
+                return;
+            }
+            Thread.sleep(100);
+        }
+        assertThat(batches.findById(id).orElseThrow().getStatus()).isEqualTo(expected);
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder batchRequest(String fileId, String key) {
+        return post("/api/reconciliation/batches").header("Authorization", "Bearer fictional-admin")
+                .header("Idempotency-Key", key).contentType("application/json")
+                .content("{\"fileId\":\"" + fileId + "\"}");
     }
 
     @Test

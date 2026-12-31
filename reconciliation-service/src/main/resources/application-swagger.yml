@@ -8,3 +8,5 @@ springdoc:
   override-with-generic-response: false
   paths-to-match:
     - /api/compensation/files
+    - /api/reconciliation/batches
+    - /api/reconciliation/batches/{id}

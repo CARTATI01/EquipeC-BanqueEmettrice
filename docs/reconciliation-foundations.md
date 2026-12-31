@@ -134,11 +134,50 @@ sujets séparés de la signature JWT.
 
 ## Configuration et points ouverts
 
+### Orchestration des batches
+
+- `POST /api/reconciliation/batches` accepte `{"fileId": "..."}` avec
+  une clé `Idempotency-Key` obligatoire et renvoie `202` avec `batchId`,
+  `fileId` et `status`. `GET /api/reconciliation/batches/{id}`
+  retourne l'état courant.
+- Le Bearer est vérifié par `GET /api/users/me` de User Service.
+  Seul le profil ADMIN actif est admis. L'UUID authentifié et l'empreinte
+  de la clé délimitent le rejeu. Aucune identité issue d'un header
+  personnalisé ou du corps n'est utilisée. Configurer
+  `reconciliation.user-service.base-url` et, au besoin, les délais
+  `connect-timeout` et `read-timeout`. HTTP est réservé au développement
+  isolé. Utiliser TLS avec validation du certificat hors développement.
+- Le lancement exige un fichier déjà VALIDATED. Il ne valide aucun fichier,
+  ne simule aucun contrôle d'intégrité et refuse RECEIVED ou REJECTED.
+  V5 mémorise la liaison d'idempotence avec le batch. V6 ajoute les
+  permissions et l'unicité PostgreSQL d'une exécution PENDING ou RUNNING
+  par fichier. La transaction verrouille le fichier et crée le batch et sa
+  liaison ensemble. Une même clé pour le même ADMIN et fichier retrouve
+  le même batch avec son état courant. Réutiliser la clé pour un autre
+  fichier, ou lancer une autre exécution pendant un batch actif, donne 409.
+- Le binôme fournit un bean `ReconciliationBatchEngine` unique.
+  `execute(Execution)` reçoit les identifiants et la date métier.
+  Le travail se fait après le commit du lancement, hors transaction
+  d'orchestration. Le moteur gère ses écritures et ne retourne qu'après
+  leur validation. Le worker conserve les transitions PENDING, RUNNING,
+  puis COMPLETED ou FAILED. Sans moteur unique, une nouvelle demande
+  reçoit 503 et aucun batch n'est créé.
+- Le worker traite les demandes manuelles sur un exécuteur local à
+  capacité bornée. Une saturation rend la tentative FAILED et renvoie
+  503. La reprise automatique d'un batch interrompu par un arrêt du
+  processus reste à concevoir avec le moteur. Ne pas réexécuter
+  implicitement un batch RUNNING lors du démarrage.
+- `reconciliation.batch.schedule.cron` prépare le créneau
+  `0 5 0 * * *` en UTC. `reconciliation.batch.schedule.enabled`
+  vaut false. Aucun déclencheur n'est enregistré. L'activation est
+  refusée tant que les règles de sélection des fichiers et le moteur
+  automatique ne sont pas raccordés.
+
 Le profil docker utilise la base `reconciliation` et les rôles
 `reconciliation_app` et `reconciliation_flyway` existants. Flyway charge
 `classpath:db/migration,classpath:db/postgresql`. Hibernate valide le
 schéma. Les profils local et test H2 utilisent uniquement les migrations
-communes. V1 à V4 sont propres à Reconciliation Service et indépendantes
+communes. V1 à V6 sont propres à Reconciliation Service et indépendantes
 des versions Flyway d'Issuer Core.
 
 `reconciliation.business-day.cutoff` vaut `00:00` par défaut.

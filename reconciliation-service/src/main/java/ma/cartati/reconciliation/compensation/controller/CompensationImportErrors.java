@@ -3,6 +3,8 @@ package ma.cartati.reconciliation.compensation.controller;
 import java.time.Instant;
 import ma.cartati.reconciliation.compensation.service.CompensationImportService;
 import ma.cartati.reconciliation.security.CompensationSecurityConfiguration;
+import ma.cartati.reconciliation.reconciliation.controller.ReconciliationBatchController;
+import ma.cartati.reconciliation.reconciliation.service.BatchRejected;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -12,10 +14,10 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
-@RestControllerAdvice(assignableTypes = CompensationImportController.class)
+@RestControllerAdvice(assignableTypes = {CompensationImportController.class, ReconciliationBatchController.class})
 public class CompensationImportErrors {
     @ExceptionHandler({MethodArgumentNotValidException.class, HttpMessageNotReadableException.class,
-            IllegalArgumentException.class})
+            IllegalArgumentException.class, org.springframework.web.method.annotation.MethodArgumentTypeMismatchException.class})
     ResponseEntity<Error> invalid() {
         return error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "Requête de compensation invalide");
     }
@@ -23,6 +25,16 @@ public class CompensationImportErrors {
     @ExceptionHandler(CompensationImportService.Conflict.class)
     ResponseEntity<Error> conflict() {
         return error(HttpStatus.CONFLICT, "IDEMPOTENCY_CONFLICT", "Conflit de compensation");
+    }
+
+    @ExceptionHandler(BatchRejected.class)
+    ResponseEntity<Error> batchRejected(BatchRejected failure) {
+        var status = switch (failure.code()) {
+            case COMPENSATION_FILE_NOT_FOUND, BATCH_NOT_FOUND -> HttpStatus.NOT_FOUND;
+            case RECONCILIATION_ENGINE_UNAVAILABLE -> HttpStatus.SERVICE_UNAVAILABLE;
+            default -> HttpStatus.CONFLICT;
+        };
+        return error(status, failure.code().name(), status.getReasonPhrase());
     }
 
     @ExceptionHandler(CompensationSecurityConfiguration.Unauthenticated.class)
