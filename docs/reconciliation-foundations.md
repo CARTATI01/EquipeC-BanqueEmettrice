@@ -100,13 +100,37 @@ l'ordre et la multiplicité des lignes entrent dans ce calcul. Il ne
 sert pas de checksum du transport. Le fichier, les lignes et la
 liaison idempotente sont validés dans la même transaction.
 
-La route vérifie son appelant avant de lire le corps. Le port
-`CompensationSwitchAuthenticator` attend un adaptateur approuvé.
+La route vérifie son appelant avant de lire le corps. L'adaptateur JWT
+de `CompensationSwitchAuthenticator` reste désactivé par défaut.
 En son absence, un Bearer bien formé reçoit `503`. Un Bearer absent ou
-invalide reçoit `401` et une identité authentifiée non autorisée
+invalide reçoit `401` et un jeton signé destiné à un autre usage
 reçoit `403`. Aucun token fictif n'est accepté en production.
 La documentation est visible avec le profil `swagger` à
 `/v3/api-docs` et `/swagger-ui.html`.
+
+### Profil JWT technique B–C
+
+Après accord interéquipes, renseigner les propriétés suivantes par
+configuration externe :
+
+| Propriété | Valeur attendue |
+| --- | --- |
+| `reconciliation.switch-jwt.enabled` | `true` uniquement après validation du profil et du secret |
+| `reconciliation.switch-jwt.issuer` | Claim `iss` exact convenu avec B |
+| `reconciliation.switch-jwt.subject` | Claim `sub` exact du microservice émetteur confirmé par B |
+| `reconciliation.switch-jwt.secret-base64` | Secret interservices dédié, encodé en Base64, d'au moins 32 octets après décodage |
+
+Le secret doit rester hors Git et distinct du secret JWT du User Service.
+La signature est limitée à HS256. Le JWT doit avoir une échéance `exp`
+future, l'audience unique `reconciliation-service`, `role=ROLE_SWITCH`
+et `token_type=SERVICE`. L'audience seule ou dans un tableau d'un élément
+est acceptée. Si `nbf` est présent, sa date d'effet est vérifiée. Une
+activation explicite avec un paramètre manquant ou une clé invalide
+empêche le démarrage.
+
+L'essai réel devra utiliser un jeton émis par le microservice B confirmé.
+Le checksum de transport et la signature HMAC du fichier restent des
+sujets séparés de la signature JWT.
 
 ## Configuration et points ouverts
 
@@ -126,9 +150,9 @@ classent aucune ligne en opération tardive.
 
 La simulation accepte explicitement les fichiers avec `entries: []`.
 Le checksum de transport SHA-256, la signature HMAC, les totaux, les
-dates d'origine des opérations tardives et le Bearer interservices
-proposé par B restent soumis à validation. Aucun de ces champs ni
-mécanismes n'a été ajouté au contrat partagé.
+dates d'origine des opérations tardives et la configuration effective
+du Bearer interservices restent soumis à validation. Aucun de ces
+champs n'a été ajouté au contrat partagé.
 
 ```powershell
 mvn -pl reconciliation-service "-Dreconciliation.postgres.tests=true" "-Dapi.version=1.44" test

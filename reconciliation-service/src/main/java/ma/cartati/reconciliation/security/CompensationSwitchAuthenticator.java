@@ -1,6 +1,6 @@
 package ma.cartati.reconciliation.security;
 
-/** Port for the future approved B-C authentication adapter. */
+/** Port for B-C authentication. */
 public interface CompensationSwitchAuthenticator {
     Result authenticate(String bearer);
 
