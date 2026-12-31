@@ -40,6 +40,9 @@ import ma.cartati.issuer.payment.dto.request.OtpRequest;
 import ma.cartati.issuer.payment.service.PaymentOtpService;
 import ma.cartati.issuer.payment.service.FundReservationService;
 import ma.cartati.issuer.payment.service.PaymentCaptureService;
+import ma.cartati.issuer.payment.service.PaymentReversalService;
+import ma.cartati.issuer.payment.dto.request.ReversalRequest;
+import ma.cartati.issuer.payment.controller.PaymentReversalController;
 import ma.cartati.issuer.payment.dto.request.CaptureRequest;
 import ma.cartati.issuer.ledger.repository.LedgerEntryRepository;
 import ma.cartati.issuer.ledger.service.LedgerEntryService;
@@ -79,7 +82,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 @EnabledIfSystemProperty(named = "cfl33.postgres.tests", matches = "true")
 @DataJpaTest(showSql = false)
 @Import({PaymentAuthorizationService.class, PaymentOtpService.class, FundReservationService.class, IdempotencyService.class,
-        PaymentCaptureService.class, LedgerEntryService.class, LedgerEntryRepository.class,
+        PaymentCaptureService.class, PaymentReversalService.class, LedgerEntryService.class, LedgerEntryRepository.class,
         PaymentTransactionPostgresTests.Configuration.class})
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test")
@@ -123,6 +126,7 @@ class PaymentTransactionPostgresTests {
     @Autowired private PaymentAuthorizationService authorizations;
     @Autowired private FundReservationService holds;
     @Autowired private PaymentCaptureService captures;
+    @Autowired private PaymentReversalService reversalService;
     @Autowired private JweDecryptionService verification;
     @Autowired private CardLimitPolicyRepository policies;
     @Autowired private FundReservationRepository reservations;
@@ -611,11 +615,17 @@ class PaymentTransactionPostgresTests {
         assertThat(available(account)).isEqualByComparingTo("1000");
     }
 
+    private DecisionResponse reverse(String id, String key) {
+        return reversalService.reverse(id, new ReversalRequest("reverse-" + id, PaymentDecisionReason.ISSUER_TIMEOUT),
+                "test-switch", key, new PaymentBusinessCalendar("UTC", "00:00"));
+    }
+
     @Test
     void earlyReversalCannotBeReactivatedByLateRequest() {
         UUID account = fundedCard();
-        transactions.executeWithoutResult(status -> reversals.save(Reversal.early(
-                "late-auth", "late-operation", PaymentDecisionReason.ISSUER_TIMEOUT, NOW)));
+        var initial = reverse("late-auth", "early-reversal-key");
+        assertThat(initial.status()).isEqualTo(PaymentStatus.ANNULEE);
+        assertThat(reverse("late-auth", "early-reversal-key")).isEqualTo(initial);
         var cancelled = authorize("late-auth", PaymentChannel.TERMINAL);
         assertThat(cancelled).isEqualTo(new DecisionResponse("late-auth", PaymentStatus.ANNULEE,
                 PaymentDecisionReason.ISSUER_TIMEOUT, null));
@@ -623,6 +633,113 @@ class PaymentTransactionPostgresTests {
                 .isEqualTo(cancelled);
         assertThat(payments.findByTransactionId("late-auth")).isEmpty();
         assertThat(available(account)).isEqualByComparingTo("1000");
+    }
+
+    @Test
+    void timeoutAfterAuthorizationReleasesOnceEvenWithConcurrentRetries() throws Exception {
+        var account = fundedCard();
+        String id = "timeout-authorized";
+        authorize(id, PaymentChannel.TERMINAL);
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return reverse(id, "reversal-retry-key-1");
+            });
+            var second = pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return reverse(id, "reversal-retry-key-2");
+            });
+            var decision = first.get(30, TimeUnit.SECONDS);
+            assertThat(decision.status()).isEqualTo(PaymentStatus.ANNULEE);
+            assertThat(second.get(30, TimeUnit.SECONDS)).isEqualTo(decision);
+            assertThat(reverse(id, "reversal-retry-key-1")).isEqualTo(decision);
+        }
+        var payment = payments.findByTransactionId(id).orElseThrow();
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.ANNULEE);
+        var hold = reservations.findByPaymentTransactionId(payment.getId()).orElseThrow();
+        assertThat(hold.getStatus().name()).isEqualTo("RELEASED");
+        assertThat(reversals.findByTransactionId(id).orElseThrow().getFundReservationId()).isEqualTo(hold.getId());
+        assertThatThrownBy(() -> capture(id)).isInstanceOf(PaymentCaptureService.Conflict.class);
+        assertThat(available(account)).isEqualByComparingTo("1000");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ledger_entries WHERE transaction_id=?", Long.class, id))
+                .isZero();
+    }
+
+    @Test
+    void reversalInvalidatesPendingOtpWithoutCreatingReservation() {
+        var account = fundedCard();
+        String id = "reversal-otp";
+        authorize(id, PaymentChannel.ONLINE);
+        assertThat(reverse(id, "reversal-pending-key").status()).isEqualTo(PaymentStatus.ANNULEE);
+        var payment = payments.findByTransactionId(id).orElseThrow();
+        assertThat(challenges.findByPaymentTransactionId(payment.getId()).orElseThrow().getStatus().name())
+                .isEqualTo("INVALIDATED");
+        assertThatThrownBy(() -> confirm(id, "late", false)).isInstanceOf(PaymentOtpService.Conflict.class);
+        assertThat(reservations.findByPaymentTransactionId(payment.getId())).isEmpty();
+        assertThat(available(account)).isEqualByComparingTo("1000");
+    }
+
+    @Test
+    void reversalAndCaptureCannotBothCommit() throws Exception {
+        var account = fundedCard();
+        String id = "capture-reversal-race";
+        authorize(id, PaymentChannel.TERMINAL);
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var debit = pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                try { return capture(id).status(); }
+                catch (PaymentCaptureService.Conflict conflict) { return null; }
+            });
+            var cancellation = pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                try { return reverse(id, "race-reversal-key").status(); }
+                catch (PaymentReversalService.Conflict conflict) { return null; }
+            });
+            var captured = debit.get(30, TimeUnit.SECONDS);
+            var cancelled = cancellation.get(30, TimeUnit.SECONDS);
+            var payment = payments.findByTransactionId(id).orElseThrow();
+            assertThat(java.util.Arrays.asList(captured, cancelled)).containsExactlyInAnyOrder(payment.getStatus(), null);
+            boolean won = payment.getStatus() == PaymentStatus.CAPTUREE;
+            assertThat(reversals.findByTransactionId(id).isPresent()).isEqualTo(!won);
+            assertThat(available(account)).isEqualByComparingTo(won ? "400" : "1000");
+            assertThat(sources.findById(account).orElseThrow().getReservedAmount()).isZero();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM ledger_entries WHERE transaction_id=?", Long.class, id))
+                    .isEqualTo(won ? 1L : 0L);
+        }
+    }
+
+    @Test
+    void httpReversalChecksReasonReplayAndCapturedState() throws Exception {
+        var account = fundedCard();
+        authorize("already-captured", PaymentChannel.TERMINAL);
+        capture("already-captured");
+        authorize("merchant-cancel", PaymentChannel.TERMINAL, 10000, "auth-merchant-cancel");
+        var controller = new PaymentReversalController(reversalService, Optional.of(new PaymentBusinessCalendar("UTC", "00:00")));
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller)
+                .setControllerAdvice(new ma.cartati.issuer.exception.IssuerExceptionHandler()).build();
+        var principal = org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated(
+                new PaymentAuthorizationController.SwitchPrincipal("test-switch"), null, java.util.List.of());
+        java.util.function.BiFunction<String, String, org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder>
+                request = (id, reason) -> org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .post("/api/transactions/{id}/reversal", id).principal(principal).contentType("application/json")
+                .header("Idempotency-Key", "reversal-http-key-1").header("X-Correlation-ID", "reversal-http")
+                .content("""
+                        {"operationId":"op-http-reversal","reason":"%s"}
+                        """.formatted(reason));
+        assertThat(mvc.perform(request.apply("merchant-cancel", "BAD")).andReturn().getResponse().getStatus()).isEqualTo(400);
+        assertThat(mvc.perform(request.apply("already-captured", "ISSUER_TIMEOUT")).andReturn()
+                .getResponse().getStatus()).isEqualTo(409);
+        assertThat(reversals.findByTransactionId("already-captured")).isEmpty();
+        var response = mvc.perform(request.apply("merchant-cancel", "MERCHANT_CANCELLATION")).andReturn().getResponse();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(response.getContentAsString()).contains("ANNULEE", "MERCHANT_CANCELLATION", "merchant-cancel");
+        assertThat(mvc.perform(request.apply("merchant-cancel", "MERCHANT_CANCELLATION")).andReturn()
+                .getResponse().getContentAsString()).isEqualTo(response.getContentAsString());
+        assertThat(mvc.perform(request.apply("merchant-cancel", "ISSUER_TIMEOUT")).andReturn()
+                .getResponse().getStatus()).isEqualTo(409);
+        assertThat(available(account)).isEqualByComparingTo("400");
     }
 
     @Test
