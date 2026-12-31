@@ -77,6 +77,19 @@ Le même Switch retrouve sa décision initiale avec une nouvelle clé si les
 données correspondent. Un changement de contenu donne HTTP 409. Le rejeu ne
 modifie ni la réservation ni l'état courant d'une transaction annulée.
 
+## Libération d’une réservation existante
+
+`FundReservationService.releaseForCancellation` verrouille le `transactionId`, puis la source
+de financement. Il vérifie que la réservation correspond au montant et à la source du paiement.
+Dans une même transaction, le paiement passe de `AUTORISEE` à `ANNULEE`, la réservation de
+`ACTIVE` à `RELEASED`. Le service libère le montant sur la source et sur les plafonds journalier
+et mensuel de la date d’autorisation. Le solde comptable reste inchangé.
+
+Si un compteur manque, la transaction entière est annulée. Un second appel pour une réservation
+déjà libérée ne modifie aucun solde. Cette opération interne ne traite ni les annulations
+anticipées ni les paiements en attente d’OTP. L’arbitrage entre capture et annulation
+concurrentes reste à valider avec le Switch.
+
 ## Carte virtuelle à usage unique
 
 Une première réservation bloque toute nouvelle autorisation, même si le compte

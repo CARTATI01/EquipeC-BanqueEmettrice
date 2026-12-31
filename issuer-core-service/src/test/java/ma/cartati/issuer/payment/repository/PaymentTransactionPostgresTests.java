@@ -38,6 +38,7 @@ import ma.cartati.issuer.limit.enums.LimitPeriod;
 import ma.cartati.issuer.payment.dto.request.AuthorizationRequest;
 import ma.cartati.issuer.payment.dto.request.OtpRequest;
 import ma.cartati.issuer.payment.service.PaymentOtpService;
+import ma.cartati.issuer.payment.service.FundReservationService;
 import ma.cartati.issuer.payment.service.OtpDeliveryService;
 import ma.cartati.issuer.payment.controller.PaymentAuthorizationController;
 import ma.cartati.issuer.payment.service.PaymentBusinessCalendar;
@@ -73,7 +74,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 
 @EnabledIfSystemProperty(named = "cfl33.postgres.tests", matches = "true")
 @DataJpaTest(showSql = false)
-@Import({PaymentAuthorizationService.class, PaymentOtpService.class, IdempotencyService.class,
+@Import({PaymentAuthorizationService.class, PaymentOtpService.class, FundReservationService.class, IdempotencyService.class,
         PaymentTransactionPostgresTests.Configuration.class})
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test")
@@ -115,6 +116,7 @@ class PaymentTransactionPostgresTests {
     @Autowired private TestDelivery delivery;
 
     @Autowired private PaymentAuthorizationService authorizations;
+    @Autowired private FundReservationService holds;
     @Autowired private JweDecryptionService verification;
     @Autowired private CardLimitPolicyRepository policies;
     @Autowired private FundReservationRepository reservations;
@@ -316,35 +318,96 @@ class PaymentTransactionPostgresTests {
         return jdbc.queryForObject("SELECT status FROM cards WHERE account_id=?", String.class, account);
     }
 
-    // Exercise the persistence boundary of CFL-78/80 without exposing their endpoints.
     private void settleVirtual(UUID account, String id, boolean capture) {
+        if (!capture) {
+            holds.releaseForCancellation(id, PaymentDecisionReason.MERCHANT_CANCELLATION,
+                    new PaymentBusinessCalendar("UTC", "00:00"));
+            return;
+        }
         transactions.executeWithoutResult(status -> {
             var source = sources.findByIdForUpdate(account).orElseThrow();
             var payment = payments.findByTransactionId(id).orElseThrow();
             var hold = reservations.findByPaymentTransactionId(payment.getId()).orElseThrow();
             var amount = payment.getAmount();
-            if (capture) {
-                source.capture(amount);
-                var debit = new LedgerEntry(account, "capture-" + id, id, amount, "MAD",
-                        LedgerDirection.DEBIT, LedgerEntryType.CAPTURE, null, NOW);
-                entities.persist(debit);
-                payment.markCaptured(debit);
-            } else {
-                source.release(amount);
-                payment.markCancelled(PaymentDecisionReason.MERCHANT_CANCELLATION, NOW);
-            }
+            source.capture(amount);
+            var debit = new LedgerEntry(account, "capture-" + id, id, amount, "MAD",
+                    LedgerDirection.DEBIT, LedgerEntryType.CAPTURE, null, NOW);
+            entities.persist(debit);
+            payment.markCaptured(debit);
             hold.settle(payment);
             for (var period : LimitPeriod.values()) {
                 var start = new PaymentBusinessCalendar("UTC", "00:00").window(period, NOW).start();
                 var usage = usages.findByCardIdAndPeriodTypeAndPeriodStart(payment.getCardId(), period, start)
                         .orElseThrow();
-                if (capture) {
-                    usage.capture(amount, NOW);
-                } else {
-                    usage.release(amount, NOW);
-                }
+                usage.capture(amount, NOW);
             }
         });
+    }
+
+    @Test
+    void cancellationReleasesOnlyOnceAndRollsBackOnMissingUsage() {
+        UUID account = fundedCard();
+        String id = "release-once";
+        authorize(id, PaymentChannel.TERMINAL);
+        var reason = PaymentDecisionReason.MERCHANT_CANCELLATION;
+        var calendar = new PaymentBusinessCalendar("UTC", "00:00");
+        assertThatThrownBy(() -> holds.releaseForCancellation(id, reason,
+                (period, time) -> calendar.window(period, time.minusSeconds(86400))))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(available(account)).isEqualByComparingTo("400");
+        assertThat(payments.findByTransactionId(id).orElseThrow().isAuthorized()).isTrue();
+        holds.releaseForCancellation(id, reason, calendar);
+        holds.releaseForCancellation(id, reason, calendar);
+        var payment = payments.findByTransactionId(id).orElseThrow();
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.ANNULEE);
+        assertThat(reservations.findByPaymentTransactionId(payment.getId()).orElseThrow().getStatus().name())
+                .isEqualTo("RELEASED");
+        assertThat(available(account)).isEqualByComparingTo("1000");
+        for (var period : LimitPeriod.values()) {
+            var start = calendar.window(period, NOW).start();
+            assertThat(usages.findByCardIdAndPeriodTypeAndPeriodStart(payment.getCardId(), period, start)
+                    .orElseThrow().getReservedAmount()).isZero();
+        }
+    }
+
+    @Test
+    void concurrentCancellationsPreserveOtherReservationAndBookedBalance() throws Exception {
+        UUID account = fundedCard();
+        var calendar = new PaymentBusinessCalendar("UTC", "00:00");
+        String id = "release-parallel";
+        assertThat(authorize(id, PaymentChannel.TERMINAL, 20000, "release-parallel-key").status())
+                .isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(authorize("keep-reserved", PaymentChannel.TERMINAL, 30000, "keep-reserved-key").status())
+                .isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(available(account)).isEqualByComparingTo("500");
+
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            java.util.concurrent.Callable<Void> cancel = () -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                holds.releaseForCancellation(id, PaymentDecisionReason.MERCHANT_CANCELLATION, calendar);
+                return null;
+            };
+            var first = pool.submit(cancel);
+            var second = pool.submit(cancel);
+            first.get(30, TimeUnit.SECONDS);
+            second.get(30, TimeUnit.SECONDS);
+        }
+
+        var source = sources.findById(account).orElseThrow();
+        assertThat(source.getBookedBalance()).isEqualByComparingTo("1000");
+        assertThat(source.getReservedAmount()).isEqualByComparingTo("300");
+        assertThat(source.getAvailableBalance()).isEqualByComparingTo("700");
+        assertThat(payments.findByTransactionId(id).orElseThrow().getStatus()).isEqualTo(PaymentStatus.ANNULEE);
+        var other = payments.findByTransactionId("keep-reserved").orElseThrow();
+        assertThat(other.isAuthorized()).isTrue();
+        assertThat(reservations.findByPaymentTransactionId(other.getId()).orElseThrow().getStatus().name())
+                .isEqualTo("ACTIVE");
+        for (var period : LimitPeriod.values()) {
+            var start = calendar.window(period, NOW).start();
+            assertThat(usages.findByCardIdAndPeriodTypeAndPeriodStart(other.getCardId(), period, start)
+                    .orElseThrow().getReservedAmount()).isEqualByComparingTo("300");
+        }
     }
 
     @Test
