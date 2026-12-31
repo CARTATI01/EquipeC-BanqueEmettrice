@@ -1,9 +1,12 @@
 package ma.cartati.reconciliation;
 
+import ma.cartati.reconciliation.config.BusinessDayProperties;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 
 @SpringBootApplication
+@EnableConfigurationProperties(BusinessDayProperties.class)
 public class ReconciliationApplication {
 
     public static void main(String[] args) {

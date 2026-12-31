@@ -9,6 +9,7 @@ spring:
     show-sql: false
 
   flyway:
+    locations: classpath:db/migration,classpath:db/postgresql
     url: ${SPRING_DATASOURCE_URL}
     user: ${SPRING_FLYWAY_USER}
     password: ${SPRING_FLYWAY_PASSWORD}

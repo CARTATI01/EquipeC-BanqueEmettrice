@@ -1,0 +1,50 @@
+package ma.cartati.reconciliation.compensation.controller;
+
+import java.time.Instant;
+import ma.cartati.reconciliation.compensation.service.CompensationImportService;
+import ma.cartati.reconciliation.security.CompensationSecurityConfiguration;
+import org.springframework.dao.DataAccessException;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.transaction.TransactionException;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+@RestControllerAdvice(assignableTypes = CompensationImportController.class)
+public class CompensationImportErrors {
+    @ExceptionHandler({MethodArgumentNotValidException.class, HttpMessageNotReadableException.class,
+            IllegalArgumentException.class})
+    ResponseEntity<Error> invalid() {
+        return error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "Requête de compensation invalide");
+    }
+
+    @ExceptionHandler(CompensationImportService.Conflict.class)
+    ResponseEntity<Error> conflict() {
+        return error(HttpStatus.CONFLICT, "IDEMPOTENCY_CONFLICT", "Conflit de compensation");
+    }
+
+    @ExceptionHandler(CompensationSecurityConfiguration.Unauthenticated.class)
+    ResponseEntity<Error> unauthorized() {
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED).header("WWW-Authenticate", "Bearer")
+                .body(new Error("AUTHENTICATION_REQUIRED", "Authentification requise", Instant.now()));
+    }
+
+    @ExceptionHandler(CompensationSecurityConfiguration.Forbidden.class)
+    ResponseEntity<Error> forbidden() {
+        return error(HttpStatus.FORBIDDEN, "ACCESS_DENIED", "Accès refusé");
+    }
+
+    @ExceptionHandler({CompensationSecurityConfiguration.Unavailable.class, DataAccessException.class,
+            TransactionException.class, jakarta.persistence.PersistenceException.class})
+    ResponseEntity<Error> unavailable() {
+        return error(HttpStatus.SERVICE_UNAVAILABLE, "COMPENSATION_UNAVAILABLE", "Import indisponible");
+    }
+
+    private static ResponseEntity<Error> error(HttpStatus status, String code, String message) {
+        return ResponseEntity.status(status).body(new Error(code, message, Instant.now()));
+    }
+
+    public record Error(String code, String message, Instant timestamp) {}
+}

@@ -1,0 +1,10 @@
+springdoc:
+  api-docs:
+    enabled: true
+    version: openapi_3_0
+  swagger-ui:
+    enabled: true
+    persist-authorization: false
+  override-with-generic-response: false
+  paths-to-match:
+    - /api/compensation/files

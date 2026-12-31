@@ -1,0 +1,275 @@
+package ma.cartati.reconciliation;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.math.BigDecimal;
+import java.sql.DriverManager;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import ma.cartati.reconciliation.compensation.repository.CompensationImportKeyRepository;
+import ma.cartati.reconciliation.security.CompensationSwitchAuthenticator;
+import ma.cartati.reconciliation.compensation.entity.CompensationEntry;
+import ma.cartati.reconciliation.compensation.entity.CompensationFile;
+import ma.cartati.reconciliation.compensation.enums.CompensationEntryType;
+import ma.cartati.reconciliation.compensation.repository.CompensationEntryRepository;
+import ma.cartati.reconciliation.compensation.repository.CompensationFileRepository;
+import ma.cartati.reconciliation.reconciliation.entity.ReconciliationBatch;
+import ma.cartati.reconciliation.reconciliation.enums.ReconciliationBatchStatus;
+import ma.cartati.reconciliation.reconciliation.repository.ReconciliationBatchRepository;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.dao.DataAccessException;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.testcontainers.containers.PostgreSQLContainer;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles("test")
+@EnabledIfSystemProperty(named = "reconciliation.postgres.tests", matches = "true")
+class ReconciliationPostgresTests {
+    private static final PostgreSQLContainer<?> DB = new PostgreSQLContainer<>("postgres:16")
+            .withDatabaseName("reconciliation").withReuse(false);
+    private static final String APP_PASSWORD = UUID.randomUUID().toString();
+    private static final String FLYWAY_PASSWORD = UUID.randomUUID().toString();
+    private static final Instant NOW = Instant.parse("2026-12-30T12:00:00Z");
+    private static final LocalDate DAY = LocalDate.of(2026, 12, 30);
+
+    @Autowired CompensationFileRepository files;
+    @Autowired CompensationEntryRepository entries;
+    @Autowired ReconciliationBatchRepository batches;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired PlatformTransactionManager transactions;
+    @Autowired MockMvc mvc;
+    @MockitoBean CompensationSwitchAuthenticator switchAuthenticator;
+    @MockitoSpyBean CompensationImportKeyRepository importKeys;
+
+    @DynamicPropertySource
+    static void postgres(DynamicPropertyRegistry properties) throws Exception {
+        DB.start();
+        try (var connection = DriverManager.getConnection(DB.getJdbcUrl(), DB.getUsername(), DB.getPassword());
+                var statement = connection.createStatement()) {
+            statement.execute("CREATE ROLE reconciliation_app LOGIN PASSWORD '" + APP_PASSWORD + "'");
+            statement.execute("CREATE ROLE reconciliation_flyway LOGIN PASSWORD '" + FLYWAY_PASSWORD + "'");
+            statement.execute("GRANT USAGE, CREATE ON SCHEMA public TO reconciliation_flyway");
+            statement.execute("GRANT USAGE ON SCHEMA public TO reconciliation_app");
+        }
+        properties.add("spring.datasource.url", DB::getJdbcUrl);
+        properties.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
+        properties.add("spring.datasource.username", () -> "reconciliation_app");
+        properties.add("spring.datasource.password", () -> APP_PASSWORD);
+        properties.add("spring.flyway.url", DB::getJdbcUrl);
+        properties.add("spring.flyway.user", () -> "reconciliation_flyway");
+        properties.add("spring.flyway.password", () -> FLYWAY_PASSWORD);
+        properties.add("spring.flyway.locations", () -> "classpath:db/migration,classpath:db/postgresql");
+    }
+
+    @AfterAll
+    static void stopDatabase() {
+        DB.stop();
+    }
+
+    @Test
+    void persistsExactAmountsAndDuplicateRowsInTheirOriginalOrder() {
+        var repeated = entry(new BigDecimal("92233720368547758.07"));
+        var file = files.save(new CompensationFile("duplicates", DAY, List.of(repeated, repeated), NOW));
+        var rows = entries.findByFile_FileIdOrderByPositionAsc(file.getFileId(), PageRequest.of(0, 2)).getContent();
+        assertThat(rows).extracting(CompensationEntry::getPosition).containsExactly(0, 1);
+        assertThat(rows).extracting(CompensationEntry::getAmount).containsExactly(repeated.amount(), repeated.amount());
+        assertThat(rows).extracting(CompensationEntry::getTransactionId).containsExactly("TX-A", "TX-A");
+        assertThatThrownBy(() -> files.save(new CompensationFile(file.getFileId(), DAY, List.of(repeated), NOW)))
+                .isInstanceOf(DataAccessException.class);
+        assertThatThrownBy(() -> new CompensationFile("fraction", DAY, List.of(entry(new BigDecimal("0.001"))), NOW))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> new CompensationFile("overflow", DAY,
+                List.of(entry(new BigDecimal("92233720368547758.08"))), NOW)).isInstanceOf(ArithmeticException.class);
+    }
+
+    @Test
+    void retainsEachAttemptAndOnlyUpdatesLifecycleMetadata() {
+        var file = files.save(new CompensationFile("history", DAY, List.of(entry(BigDecimal.ZERO)), NOW));
+        var tx = new TransactionTemplate(transactions);
+        var ids = tx.execute(status -> {
+            var stored = files.findByFileId(file.getFileId()).orElseThrow();
+            stored.validate();
+            var first = batches.save(new ReconciliationBatch(stored, NOW));
+            var second = batches.save(new ReconciliationBatch(stored, NOW.plusSeconds(3)));
+            return List.of(first.getId(), second.getId());
+        });
+        tx.executeWithoutResult(status -> {
+            batches.findById(ids.get(0)).orElseThrow().start(NOW.plusSeconds(1));
+            batches.findById(ids.get(1)).orElseThrow().start(NOW.plusSeconds(4));
+        });
+        tx.executeWithoutResult(status -> {
+            batches.findById(ids.get(0)).orElseThrow().fail(NOW.plusSeconds(2));
+            batches.findById(ids.get(1)).orElseThrow().complete(NOW.plusSeconds(5));
+        });
+        assertThat(batches.findByFile_FileIdOrderByCreatedAtDescIdDesc(file.getFileId(), PageRequest.of(0, 5)))
+                .extracting(ReconciliationBatch::getStatus)
+                .containsExactly(ReconciliationBatchStatus.COMPLETED, ReconciliationBatchStatus.FAILED);
+        assertThatThrownBy(() -> jdbc.update("UPDATE compensation_files SET business_date = CURRENT_DATE WHERE id = ?", file.getId()))
+                .isInstanceOf(DataAccessException.class);
+        assertThatThrownBy(() -> jdbc.update("UPDATE compensation_entries SET amount_cents = 0 WHERE file_pk = ?", file.getId()))
+                .isInstanceOf(DataAccessException.class);
+        assertThatThrownBy(() -> jdbc.update("DELETE FROM reconciliation_batches WHERE file_pk = ?", file.getId()))
+                .isInstanceOf(DataAccessException.class);
+        assertThatThrownBy(() -> jdbc.update("UPDATE reconciliation_batches SET status = 'FAILED' WHERE id = ?", ids.get(1)))
+                .isInstanceOf(DataAccessException.class);
+    }
+
+    @Test
+    void refusesIncompleteImportsAndAdditionalRowsWithTheApplicationRole() {
+        assertThat(jdbc.queryForObject("SELECT current_user", String.class)).isEqualTo("reconciliation_app");
+        assertThatThrownBy(() -> new TransactionTemplate(transactions).executeWithoutResult(status -> jdbc.update("""
+                INSERT INTO compensation_files
+                  (id,file_id,business_date,received_at,entry_count,status,version)
+                VALUES (?, 'incomplete', CURRENT_DATE, CURRENT_TIMESTAMP, 1, 'RECEIVED', 0)
+                """, UUID.randomUUID()))).isInstanceOf(RuntimeException.class);
+        assertThat(files.findByFileId("incomplete")).isEmpty();
+        var file = files.save(new CompensationFile("sealed", DAY, List.of(entry(BigDecimal.ONE)), NOW));
+        assertThatThrownBy(() -> jdbc.update("""
+                INSERT INTO compensation_entries
+                  (id,file_pk,position,operation_id,transaction_id,amount_cents,currency,type)
+                VALUES (?, ?, 1, 'OP', 'TX', 1, 'MAD', 'CAPTURE')
+                """, UUID.randomUUID(), file.getId())).isInstanceOf(DataAccessException.class);
+        assertThatThrownBy(() -> jdbc.update("DELETE FROM compensation_entries WHERE file_pk = ?", file.getId()))
+                .isInstanceOf(DataAccessException.class);
+    }
+
+    private static CompensationEntry.Input entry(BigDecimal amount) {
+        return new CompensationEntry.Input("OP-B", "TX-A", amount, "MAD", CompensationEntryType.CAPTURE);
+    }
+
+    @Test
+    void importsDuplicatesAndReplaysHistoricalReceiptAfterValidation() throws Exception {
+        authorizeSwitch();
+        var body = payload("http-duplicate", "[%s,%s]".formatted(jsonEntry(0), jsonEntry(0)));
+        mvc.perform(importRequest(body, "http-original-key")).andExpect(status().isCreated())
+                .andExpect(header().string("X-Correlation-ID", "fictitious-correlation"))
+                .andExpect(jsonPath("$.fileId").value("http-duplicate"))
+                .andExpect(jsonPath("$.status").value("RECEIVED"));
+        new TransactionTemplate(transactions).executeWithoutResult(tx ->
+                files.findByFileId("http-duplicate").orElseThrow().validate());
+        mvc.perform(importRequest(body, "http-original-key")).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("RECEIVED"));
+        mvc.perform(importRequest(body, "http-alias-key-001")).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("RECEIVED"));
+        var changed = payload("http-duplicate", "[%s,%s]".formatted(jsonEntry(0), jsonEntry(1)));
+        mvc.perform(importRequest(changed, "http-other-key-001")).andExpect(status().isConflict());
+        mvc.perform(importRequest(payload("different-file", "[]"), "http-alias-key-001"))
+                .andExpect(status().isConflict());
+        assertThat(entries.findByFile_FileIdOrderByPositionAsc("http-duplicate", PageRequest.of(0, 10)))
+                .extracting(CompensationEntry::getAmount).containsExactly(new BigDecimal("0.00"), new BigDecimal("0.00"));
+    }
+
+    @Test
+    void validatesHttpAndAcceptsEmptySimulationFiles() throws Exception {
+        authorizeSwitch();
+        var body = payload("empty-simulation", "[]");
+        mvc.perform(importRequest(body, "http-empty-key-001")).andExpect(status().isCreated());
+        var badBody = payload("http-invalid", "[" + jsonEntry(1) + "]");
+        for (String value : List.of(
+                badBody.replace("\"amount\":1", "\"amount\":\"1\""),
+                badBody.replace("\"amount\":1", "\"amount\":1.0"),
+                badBody.replace("\"amount\":1", "\"amount\":-1"),
+                badBody.replace("\"amount\":1", "\"amount\":9223372036854775808"),
+                badBody.replace("\"CAPTURE\"", "0"),
+                badBody.replace("\"CAPTURE\"", "\"DEPOSIT\""),
+                badBody.replace("\"MAD\"", "\"MA\""),
+                badBody.replace("\"TX-A\"", "123"),
+                badBody.replace("2026-12-30", "2026-02-30"),
+                badBody.replace("\"http-invalid\"", "\"\""),
+                payload("http-invalid", "[null]"),
+                payload("http-invalid", "null"))) {
+            mvc.perform(importRequest(value, "http-invalid-key1")).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        }
+        mvc.perform(importRequest(badBody, "short")).andExpect(status().isBadRequest());
+        mvc.perform(importRequest(badBody, "http-invalid-key1").header("Idempotency-Key", "duplicate-key-01"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/api/compensation/files").header("Authorization", "Bearer fictional-switch")
+                        .header("Idempotency-Key", "http-invalid-key1").contentType("application/json").content(badBody))
+                .andExpect(status().isBadRequest());
+        when(switchAuthenticator.authenticate("fictional-switch")).thenReturn(CompensationSwitchAuthenticator.Result.INVALID);
+        mvc.perform(importRequest(badBody, "http-invalid-key1")).andExpect(status().isUnauthorized());
+        when(switchAuthenticator.authenticate("fictional-switch")).thenReturn(CompensationSwitchAuthenticator.Result.FORBIDDEN);
+        mvc.perform(importRequest(badBody, "http-invalid-key1")).andExpect(status().isForbidden());
+        assertThat(files.findByFileId("http-invalid")).isEmpty();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void concurrentImportsCommitOnceAndRejectDivergentReuse(boolean identical) throws Exception {
+        authorizeSwitch();
+        var barrier = new CyclicBarrier(2);
+        doAnswer(invocation -> {
+            barrier.await(15, TimeUnit.SECONDS);
+            return CompensationSwitchAuthenticator.Result.AUTHORIZED;
+        }).when(switchAuthenticator).authenticate("fictional-switch");
+        var fileId = "http-concurrent-" + identical;
+        var key = "http-concurrent-key-" + identical;
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var first = executor.submit(() -> mvc.perform(importRequest(payload(fileId, "[" + jsonEntry(1) + "]"),
+                    key)).andReturn().getResponse().getStatus());
+            var second = executor.submit(() -> mvc.perform(importRequest(payload(fileId, "[" + jsonEntry(identical ? 1 : 2) + "]"),
+                    key)).andReturn().getResponse().getStatus());
+            assertThat(List.of(first.get(30, TimeUnit.SECONDS), second.get(30, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(201, identical ? 201 : 409);
+        }
+        assertThat(entries.findByFile_FileIdOrderByPositionAsc(fileId, PageRequest.of(0, 10))).hasSize(1);
+    }
+
+    @Test
+    void rollsBackFileAndLinesWhenReceiptBindingCannotBeWritten() throws Exception {
+        authorizeSwitch();
+        doThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"))
+                .when(importKeys).insert(anyString(), any(UUID.class), anyString());
+        mvc.perform(importRequest(payload("http-rollback", "[" + jsonEntry(5) + "]"), "http-rollback-key-01"))
+                .andExpect(status().isServiceUnavailable());
+        assertThat(files.findByFileId("http-rollback")).isEmpty();
+        assertThat(entries.findByFile_FileIdOrderByPositionAsc("http-rollback", PageRequest.of(0, 10))).isEmpty();
+    }
+
+    private void authorizeSwitch() {
+        when(switchAuthenticator.authenticate("fictional-switch")).thenReturn(CompensationSwitchAuthenticator.Result.AUTHORIZED);
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder importRequest(String body, String key) {
+        return post("/api/compensation/files").contentType("application/json")
+                .header("Authorization", "Bearer fictional-switch").header("Idempotency-Key", key)
+                .header("X-Correlation-ID", "fictitious-correlation").content(body);
+    }
+
+    private static String payload(String file, String rows) {
+        return """
+                {"fileId":"%s","businessDate":"2026-12-30","entries":%s}
+                """.formatted(file, rows);
+    }
+
+    private static String jsonEntry(int cents) {
+        return """
+                {"operationId":"OP-B","transactionId":"TX-A","amount":%d,"currency":"MAD","type":"CAPTURE"}
+                """.formatted(cents);
+    }
+}
