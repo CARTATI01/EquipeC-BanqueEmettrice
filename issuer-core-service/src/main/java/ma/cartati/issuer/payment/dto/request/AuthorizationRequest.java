@@ -31,6 +31,9 @@ public record AuthorizationRequest(String transactionId, long amount, String cur
             case "MOBILE_WALLET" -> PaymentChannel.MOBILE_WALLET;
             default -> throw new IllegalArgumentException("Invalid channel");
         };
+        if (wallet != (channel == PaymentChannel.MOBILE_WALLET)) {
+            throw new IllegalArgumentException("Payment channel and instrument do not match");
+        }
         return new AuthorizationRequest(PaymentInputs.text(body.get("transactionId")),
                 PaymentInputs.cents(body.get("amount")), currency, PaymentInputs.text(body.get("merchantId")),
                 channel, bin, last4, card ? PaymentInputs.text(body.get("encryptedCardData")) : null,

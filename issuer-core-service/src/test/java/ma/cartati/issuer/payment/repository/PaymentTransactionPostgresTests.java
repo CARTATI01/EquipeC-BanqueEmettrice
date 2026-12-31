@@ -1,16 +1,49 @@
 package ma.cartati.issuer.payment.repository;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.EntityManager;
 import java.math.BigDecimal;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.time.Clock;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import ma.cartati.issuer.account.entity.BankAccount;
+import ma.cartati.issuer.funding.repository.FundingSourceRepository;
+import ma.cartati.issuer.ledger.entity.LedgerEntry;
+import ma.cartati.issuer.ledger.enums.LedgerDirection;
+import ma.cartati.issuer.ledger.enums.LedgerEntryType;
+import ma.cartati.issuer.limit.repository.LimitUsageRepository;
+import ma.cartati.issuer.card.entity.Card;
+import ma.cartati.issuer.card.entity.PrepaidBalance;
+import ma.cartati.issuer.card.entity.PrepaidCard;
+import ma.cartati.issuer.card.enums.IdentificationLevel;
+import ma.cartati.issuer.limit.entity.LimitUsage;
+import ma.cartati.issuer.card.entity.ClassicCard;
+import ma.cartati.issuer.card.entity.VirtualCard;
+import ma.cartati.issuer.card.enums.CardType;
+import ma.cartati.issuer.card.jwe.JweDecryptionService;
+import ma.cartati.issuer.card.repository.CardLimitPolicyRepository;
+import ma.cartati.issuer.idempotency.service.IdempotencyService;
+import ma.cartati.issuer.limit.enums.LimitPeriod;
+import ma.cartati.issuer.payment.dto.request.AuthorizationRequest;
+import ma.cartati.issuer.payment.controller.PaymentAuthorizationController;
+import ma.cartati.issuer.payment.service.PaymentBusinessCalendar;
+import ma.cartati.issuer.payment.dto.response.DecisionResponse;
+import ma.cartati.issuer.payment.service.PaymentAuthorizationService;
 import ma.cartati.issuer.payment.entity.PaymentTransaction;
 import ma.cartati.issuer.payment.entity.OtpChallenge;
 import ma.cartati.issuer.payment.entity.Reversal;
+import ma.cartati.issuer.payment.entity.Refund;
 import ma.cartati.issuer.payment.enums.OtpChallengeStatus;
 import ma.cartati.issuer.payment.enums.PaymentChannel;
 import ma.cartati.issuer.payment.enums.PaymentDecisionReason;
@@ -19,6 +52,9 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -34,10 +70,624 @@ import org.testcontainers.containers.PostgreSQLContainer;
 
 @EnabledIfSystemProperty(named = "cfl33.postgres.tests", matches = "true")
 @DataJpaTest(showSql = false)
+@Import({PaymentAuthorizationService.class, IdempotencyService.class, PaymentTransactionPostgresTests.Configuration.class})
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @ActiveProfiles("test")
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class PaymentTransactionPostgresTests {
+    private static final Instant NOW = Instant.parse("2026-12-15T12:00:00Z");
+
+    @TestConfiguration
+    static class Configuration {
+        @Bean Clock bankAccountClock() { return Clock.fixed(NOW, ZoneOffset.UTC); }
+        @Bean ObjectMapper mapper() { return new ObjectMapper(); }
+        @Bean JweDecryptionService verification() { return mock(JweDecryptionService.class); }
+    }
+
+    @Autowired private PaymentAuthorizationService authorizations;
+    @Autowired private JweDecryptionService verification;
+    @Autowired private CardLimitPolicyRepository policies;
+    @Autowired private FundReservationRepository reservations;
+    @Autowired private FundingSourceRepository sources;
+    @Autowired private LimitUsageRepository usages;
+
+    private static final UUID AES = UUID.randomUUID();
+    private static final UUID HMAC = UUID.randomUUID();
+
+    // Synthetic metadata only. The isolated database enforces card coverage even with a mock verifier.
+    private static synchronized void prepareCardFixture() {
+        try (var connection = DriverManager.getConnection(DB.getJdbcUrl(), DB.getUsername(), DB.getPassword())) {
+            var admin = new JdbcTemplate(new org.springframework.jdbc.datasource.SingleConnectionDataSource(connection, true));
+            if (Boolean.TRUE.equals(admin.queryForObject("SELECT issuance_open FROM pan_rotation_state", Boolean.class))) {
+                return;
+            }
+            UUID generation = UUID.randomUUID();
+            admin.update("INSERT INTO pan_key_bindings VALUES (?, 'test', 'aes', ?), (?, 'test', 'hmac', ?)",
+                    AES, new byte[32], HMAC, new byte[32]);
+            admin.update("INSERT INTO pan_crypto_policy VALUES (TRUE, ?, ?, ?, NULL)", generation, AES, HMAC);
+            admin.queryForList("SELECT pan_set_issuance(?, TRUE)", generation);
+        } catch (SQLException ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    private UUID fundedCard() {
+        return fundedCard(null, false, null, NOW.plusSeconds(3600));
+    }
+
+    private UUID fundedCard(BigDecimal budget, boolean singleUse, String merchant, Instant expiresAt) {
+        prepareCardFixture();
+        return transactions.execute(status -> {
+            String number = "CPT-" + String.format("%012d", java.util.concurrent.ThreadLocalRandom.current()
+                    .nextLong(1_000_000_000_000L));
+            var account = new BankAccount(UUID.randomUUID(), number, UUID.randomUUID(), NOW);
+            entities.persist(account);
+            account.credit(new BigDecimal("1000.00"));
+            var type = budget == null ? CardType.CLASSIC : CardType.VIRTUAL;
+            var policy = policies.findByTypeAndIdentificationLevelAndRevision(type, null, 1).orElseThrow();
+            var card = budget == null
+                    ? new ClassicCard(account, "1234", NOW, LocalDate.of(2030, 1, 1), policy)
+                    : new VirtualCard(account, account.getHolderId(), "1234", NOW.minusSeconds(60),
+                            LocalDate.ofInstant(expiresAt, ZoneOffset.UTC), policy, expiresAt, budget, singleUse, merchant);
+            persistTestCard(card);
+            return account.getId();
+        });
+    }
+
+    private void persistTestCard(Card card) {
+        entities.persist(card);
+        entities.flush();
+        byte[] marker = new byte[32];
+        new java.security.SecureRandom().nextBytes(marker);
+        jdbc.update("INSERT INTO card_pan_protections VALUES (?, 1, ?, ?, ?)",
+                card.getId(), AES.toString(), java.util.Arrays.copyOf(marker, 12), new byte[32]);
+        jdbc.update("INSERT INTO card_pan_fingerprints VALUES (?, ?, ?, ?)",
+                UUID.randomUUID(), card.getId(), HMAC.toString(), marker);
+        when(verification.verifyCard("test-envelope", "test-key", "12345678", "1234"))
+                .thenReturn(Optional.of(card.getId()));
+    }
+
+    private PrepaidCard prepaid(String provision) {
+        prepareCardFixture();
+        return transactions.execute(status -> {
+            var balance = new PrepaidBalance(UUID.randomUUID());
+            entities.persist(balance);
+            balance.credit(new BigDecimal(provision));
+            var level = IdentificationLevel.ANONYMOUS;
+            var policy = policies.findByTypeAndIdentificationLevelAndRevision(CardType.PREPAID, level, 1)
+                    .orElseThrow();
+            var card = new PrepaidCard(balance, level, "1234", NOW, LocalDate.of(2030, 1, 1), policy);
+            persistTestCard(card);
+            return card;
+        });
+    }
+
+    @Test
+    void prepaidReservesOnlyItsOwnProvisionAndLeavesBookedBalanceIntact() {
+        var card = prepaid("250.00");
+        var first = authorize("prepaid-ok", PaymentChannel.TERMINAL, 20000, "prepaid-authorization-1");
+        assertThat(first.status()).isEqualTo(PaymentStatus.AUTORISEE);
+        var second = authorize("prepaid-low", PaymentChannel.TERMINAL, 5001, "prepaid-authorization-2");
+        assertThat(second.reason()).isEqualTo(PaymentDecisionReason.INSUFFICIENT_FUNDS);
+        var payment = payments.findByTransactionId("prepaid-ok").orElseThrow();
+        assertThat(payment.getFundingSourceId()).isEqualTo(card.getFundingSourceId());
+        transactions.executeWithoutResult(status -> {
+            var balance = entities.find(PrepaidBalance.class, card.getFundingSourceId());
+            assertThat(balance.getBookedBalance()).isEqualByComparingTo("250.00");
+            assertThat(balance.getReservedAmount()).isEqualByComparingTo("200.00");
+            assertThat(balance.getAvailableBalance()).isEqualByComparingTo("50.00");
+        });
+    }
+
+    @Test
+    void prepaidDailyLimitIncludesActiveReservationsAndAcceptsExactBoundary() {
+        var card = prepaid("1000");
+        assertThat(authorize("daily-first", PaymentChannel.TERMINAL, 49999, "daily-authorization-1").status())
+                .isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(authorize("daily-over", PaymentChannel.TERMINAL, 2, "daily-authorization-2").reason())
+                .isEqualTo(PaymentDecisionReason.LIMIT_EXCEEDED);
+        assertThat(authorize("daily-exact", PaymentChannel.TERMINAL, 1, "daily-authorization-3").status())
+                .isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(jdbc.queryForList("SELECT reserved_amount FROM limit_usages WHERE card_id=?",
+                BigDecimal.class, card.getId())).hasSize(2)
+                .allSatisfy(value -> assertThat(value).isEqualByComparingTo("500"));
+    }
+
+    @Test
+    void monthlyUsageCombinesEarlierCapturesAndCurrentReservations() {
+        var card = prepaid("1000");
+        transactions.executeWithoutResult(status -> {
+            var start = Instant.parse("2026-12-01T00:00:00Z");
+            var usage = new LimitUsage(card, LimitPeriod.MONTHLY, start,
+                    Instant.parse("2027-01-01T00:00:00Z"), NOW);
+            var captured = new BigDecimal("1900.00");
+            usage.reserve(card, captured, NOW);
+            usage.capture(captured, NOW);
+            entities.persist(usage);
+        });
+        assertThat(authorize("month-exact", PaymentChannel.TERMINAL, 10000, "monthly-authorization-1").status())
+                .isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(authorize("month-over", PaymentChannel.TERMINAL, 1, "monthly-authorization-2").reason())
+                .isEqualTo(PaymentDecisionReason.LIMIT_EXCEEDED);
+        var refused = payments.findByTransactionId("month-over").orElseThrow();
+        assertThat(reservations.findByPaymentTransactionId(refused.getId())).isEmpty();
+        assertThat(jdbc.queryForList("SELECT reserved_amount FROM limit_usages WHERE card_id=?",
+                BigDecimal.class, card.getId())).hasSize(2)
+                .allSatisfy(value -> assertThat(value).isEqualByComparingTo("100"));
+    }
+
+    private DecisionResponse authorize(String id, PaymentChannel channel) {
+        return authorize(id, channel, 60000, "test-authorization-" + id);
+    }
+
+    private DecisionResponse authorize(String id, PaymentChannel channel, long cents, String key) {
+        var input = new AuthorizationRequest(id, cents, "MAD", "shop", channel, "12345678",
+                "1234", "test-envelope", "test-key", null);
+        return authorizations.authorize(input, "test-switch", key,
+                (period, now) -> period == LimitPeriod.DAILY
+                        ? new PaymentAuthorizationService.Window(NOW.minusSeconds(43200), NOW.plusSeconds(43200))
+                        : new PaymentAuthorizationService.Window(Instant.parse("2026-12-01T00:00:00Z"),
+                                Instant.parse("2027-01-01T00:00:00Z")));
+    }
+
+    @Test
+    void virtualCardCountsPreviousAuthorizationsAndAllowsExactRemainingBudget() {
+        UUID account = fundedCard(new BigDecimal("800"), false, "shop", NOW.plusSeconds(60));
+        var first = authorize("virtual-first", PaymentChannel.TERMINAL);
+        assertThat(first.authorizationCode()).isNotBlank();
+        assertThat(payments.findByTransactionId("virtual-first").orElseThrow().getAuthorizationCode())
+                .isEqualTo(first.authorizationCode());
+        assertThat(authorize("virtual-first", PaymentChannel.TERMINAL)).isEqualTo(first);
+        assertThatThrownBy(() -> authorize("virtual-over", PaymentChannel.TERMINAL, 20001, "virtual-over-key-1"))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThat(payments.findByTransactionId("virtual-over")).isEmpty();
+        assertThat(available(account)).isEqualByComparingTo("400");
+        var last = authorize("virtual-last", PaymentChannel.TERMINAL, 20000, "virtual-last-key-1");
+        assertThat(last.status()).isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(last.authorizationCode()).isNotBlank().isNotEqualTo(first.authorizationCode());
+        assertThat(available(account)).isEqualByComparingTo("200");
+    }
+
+    @Test
+    void rejectsWrongMerchantBeforeOtpAndNeverReserves() {
+        UUID account = fundedCard(new BigDecimal("800"), false, "other-shop", NOW.plusSeconds(60));
+        assertThatThrownBy(() -> authorize("virtual-merchant", PaymentChannel.ONLINE))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThat(payments.findByTransactionId("virtual-merchant")).isEmpty();
+        assertThat(available(account)).isEqualByComparingTo("1000");
+    }
+
+    @Test
+    void singleUseCardIsReservedThenPermanentlyConsumedOnCapture() {
+        UUID account = fundedCard(new BigDecimal("800"), true, null, NOW.plusSeconds(60));
+        var first = authorize("virtual-single", PaymentChannel.TERMINAL);
+        assertThat(first.status()).isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(cardStatus(account)).isEqualTo("ACTIVE");
+        assertThatThrownBy(() -> jdbc.update(
+                "UPDATE cards SET status='USED', version=version+1 WHERE account_id=?", account))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> authorize("second-single", PaymentChannel.TERMINAL, 100, "second-single-key"))
+                .isInstanceOf(PaymentAuthorizationService.SingleUseConflict.class);
+        assertThat(available(account)).isEqualByComparingTo("400");
+        assertThat(authorize("virtual-single", PaymentChannel.TERMINAL, 60000, "single-replay-key"))
+                .isEqualTo(first);
+        settleVirtual(account, "virtual-single", true);
+        assertThat(cardStatus(account)).isEqualTo("USED");
+        assertThat(available(account)).isEqualByComparingTo("400");
+        assertThat(authorize("virtual-single", PaymentChannel.TERMINAL)).isEqualTo(first);
+        assertThatThrownBy(() -> authorize("after-capture", PaymentChannel.TERMINAL, 100, "after-capture-key"))
+                .isInstanceOf(PaymentAuthorizationService.SingleUseConflict.class);
+        assertThatThrownBy(() -> jdbc.update(
+                "UPDATE cards SET status='ACTIVE', version=version+1 WHERE account_id=?", account))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    private String cardStatus(UUID account) {
+        return jdbc.queryForObject("SELECT status FROM cards WHERE account_id=?", String.class, account);
+    }
+
+    // Exercise the persistence boundary of CFL-78/80 without exposing their endpoints.
+    private void settleVirtual(UUID account, String id, boolean capture) {
+        transactions.executeWithoutResult(status -> {
+            var source = sources.findByIdForUpdate(account).orElseThrow();
+            var payment = payments.findByTransactionId(id).orElseThrow();
+            var hold = reservations.findByPaymentTransactionId(payment.getId()).orElseThrow();
+            var amount = payment.getAmount();
+            if (capture) {
+                source.capture(amount);
+                var debit = new LedgerEntry(account, "capture-" + id, id, amount, "MAD",
+                        LedgerDirection.DEBIT, LedgerEntryType.CAPTURE, null, NOW);
+                entities.persist(debit);
+                payment.markCaptured(debit);
+            } else {
+                source.release(amount);
+                payment.markCancelled(PaymentDecisionReason.MERCHANT_CANCELLATION, NOW);
+            }
+            hold.settle(payment);
+            for (var period : LimitPeriod.values()) {
+                var start = new PaymentBusinessCalendar("UTC", "00:00").window(period, NOW).start();
+                var usage = usages.findByCardIdAndPeriodTypeAndPeriodStart(payment.getCardId(), period, start)
+                        .orElseThrow();
+                if (capture) {
+                    usage.capture(amount, NOW);
+                } else {
+                    usage.release(amount, NOW);
+                }
+            }
+        });
+    }
+
+    @Test
+    void releasedReservationDoesNotConsumeSingleUseCard() {
+        UUID account = fundedCard(new BigDecimal("800"), true, null, NOW.plusSeconds(60));
+        authorize("single-cancel", PaymentChannel.TERMINAL);
+        settleVirtual(account, "single-cancel", false);
+        assertThat(cardStatus(account)).isEqualTo("ACTIVE");
+        assertThat(available(account)).isEqualByComparingTo("1000");
+        assertThat(authorize("single-new", PaymentChannel.TERMINAL).status()).isEqualTo(PaymentStatus.AUTORISEE);
+    }
+
+    @Test
+    void competingPurchasesOnSingleUseCardCannotBothReserveEvenWithEnoughMoney() throws Exception {
+        UUID account = fundedCard(new BigDecimal("800"), true, null, NOW.plusSeconds(60));
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var attempts = java.util.List.of("single-left", "single-right").stream().map(id -> pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                try {
+                    return authorize(id, PaymentChannel.TERMINAL, 10000, "concurrent-key-" + id).status().name();
+                } catch (PaymentAuthorizationService.SingleUseConflict conflict) {
+                    return "CONFLICT";
+                }
+            })).toList();
+            assertThat(java.util.List.of(attempts.getFirst().get(30, TimeUnit.SECONDS),
+                    attempts.getLast().get(30, TimeUnit.SECONDS))).containsExactlyInAnyOrder("AUTORISEE", "CONFLICT");
+        }
+        assertThat(available(account)).isEqualByComparingTo("900");
+        assertThat(cardStatus(account)).isEqualTo("ACTIVE");
+    }
+
+    @Test
+    void virtualExpiryAtCurrentInstantIsFinalAndHasNoAuthorizationCode() {
+        UUID account = fundedCard(new BigDecimal("800"), false, null, NOW);
+        var result = authorize("virtual-expired", PaymentChannel.TERMINAL);
+        assertThat(result.reason()).isEqualTo(PaymentDecisionReason.CARD_EXPIRED);
+        assertThat(result.authorizationCode()).isNull();
+        assertThat(available(account)).isEqualByComparingTo("1000");
+    }
+
+    @Test
+    void reusableBudgetReturnsAfterReleaseAndCannotExceedOriginalMaximum() {
+        UUID account = fundedCard(new BigDecimal("800"), false, null, NOW.plusSeconds(60));
+        authorize("multi-cancel", PaymentChannel.TERMINAL);
+        var cardId = payments.findByTransactionId("multi-cancel").orElseThrow().getCardId();
+        assertThat(payments.committedVirtualBudget(cardId)).isEqualByComparingTo("600");
+        settleVirtual(account, "multi-cancel", false);
+        assertThat(payments.committedVirtualBudget(cardId)).isZero();
+        assertThatThrownBy(() -> authorize("over-restored", PaymentChannel.TERMINAL, 80001, "over-restored-key"))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThat(authorize("multi-retry", PaymentChannel.TERMINAL, 80000, "multi-retry-key-1").status())
+                .isEqualTo(PaymentStatus.AUTORISEE);
+    }
+
+    private void recordRefund(UUID account, String id, String refundId, String value, boolean fullyRefunded) {
+        transactions.executeWithoutResult(status -> {
+            var source = sources.findByIdForUpdate(account).orElseThrow();
+            var payment = payments.findByTransactionId(id).orElseThrow();
+            var amount = new BigDecimal(value);
+            source.credit(amount);
+            var credit = new LedgerEntry(account, refundId, id, amount, "MAD",
+                    LedgerDirection.CREDIT, LedgerEntryType.REFUND, payment.getCaptureLedgerEntryId(), NOW);
+            entities.persist(credit);
+            entities.persist(new Refund(payment, credit));
+            if (fullyRefunded) {
+                payment.markFullyRefunded(payment.getAmount());
+            }
+        });
+    }
+
+    @Test
+    void partialAndFullRefundsRestoreOnlyTheCreditedAmountsAcrossPurchases() {
+        UUID account = fundedCard(new BigDecimal("800"), false, null, NOW.plusSeconds(60));
+        String id = "multi-capture";
+        authorize(id, PaymentChannel.TERMINAL);
+        settleVirtual(account, id, true);
+        var cardId = payments.findByTransactionId(id).orElseThrow().getCardId();
+        assertThat(payments.committedVirtualBudget(cardId)).isEqualByComparingTo("600");
+        recordRefund(account, id, "credit-first", "150", false);
+        assertThat(payments.committedVirtualBudget(cardId)).isEqualByComparingTo("450");
+        assertThatThrownBy(() -> authorize("over-partial", PaymentChannel.TERMINAL, 35001, "over-partial-key"))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThat(authorize("after-partial", PaymentChannel.TERMINAL, 35000, "after-partial-key").status())
+                .isEqualTo(PaymentStatus.AUTORISEE);
+        recordRefund(account, id, "credit-second", "450", true);
+        assertThat(payments.committedVirtualBudget(cardId)).isEqualByComparingTo("350");
+        assertThat(authorize("after-complete", PaymentChannel.TERMINAL, 45000, "after-complete-key").status())
+                .isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(payments.committedVirtualBudget(cardId)).isEqualByComparingTo("800");
+    }
+
+    @Test
+    void refundDoesNotReactivateUsedCard() {
+        UUID account = fundedCard(new BigDecimal("800"), true, null, NOW.plusSeconds(60));
+        authorize("used-refund", PaymentChannel.TERMINAL);
+        settleVirtual(account, "used-refund", true);
+        recordRefund(account, "used-refund", "credit-used", "600", true);
+        assertThat(cardStatus(account)).isEqualTo("USED");
+        assertThatThrownBy(() -> authorize("reuse-after-refund", PaymentChannel.TERMINAL))
+                .isInstanceOf(PaymentAuthorizationService.SingleUseConflict.class);
+        assertThat(available(account)).isEqualByComparingTo("1000");
+    }
+
+    @Test
+    void closedCardDoesNotCreateAPaymentOrHold() {
+        UUID account = fundedCard();
+        jdbc.update("UPDATE cards SET status='CLOSED', version=version+1 WHERE account_id=?", account);
+        assertThatThrownBy(() -> authorize("closed-card", PaymentChannel.TERMINAL))
+                .isInstanceOf(PaymentAuthorizationService.InstrumentUnavailable.class);
+        assertThat(payments.findByTransactionId("closed-card")).isEmpty();
+        assertThat(available(account)).isEqualByComparingTo("1000");
+    }
+
+    @Test
+    void earlyReversalCannotBeReactivatedByLateRequest() {
+        UUID account = fundedCard();
+        transactions.executeWithoutResult(status -> reversals.save(Reversal.early(
+                "late-auth", "late-operation", PaymentDecisionReason.ISSUER_TIMEOUT, NOW)));
+        var cancelled = authorize("late-auth", PaymentChannel.TERMINAL);
+        assertThat(cancelled).isEqualTo(new DecisionResponse("late-auth", PaymentStatus.ANNULEE,
+                PaymentDecisionReason.ISSUER_TIMEOUT, null));
+        assertThat(authorize("late-auth", PaymentChannel.TERMINAL, 60000, "late-auth-second-key"))
+                .isEqualTo(cancelled);
+        assertThat(payments.findByTransactionId("late-auth")).isEmpty();
+        assertThat(available(account)).isEqualByComparingTo("1000");
+    }
+
+    @Test
+    void changedAmountWithAnotherKeyCannotReserveTwiceForSameTransaction() {
+        UUID account = fundedCard();
+        var original = authorize("changed-input", PaymentChannel.TERMINAL);
+        assertThatThrownBy(() -> authorize("changed-input", PaymentChannel.TERMINAL, 100, "changed-input-key-2"))
+                .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+        assertThat(authorize("changed-input", PaymentChannel.TERMINAL)).isEqualTo(original);
+        assertThat(available(account)).isEqualByComparingTo("400");
+    }
+
+    @Test
+    void walletUsesIssuerReferenceAndReplaysAcrossKeysWithoutJwe() {
+        UUID account = fundedCard();
+        var reference = walletReference(account);
+        clearInvocations(verification);
+        var input = wallet("wallet-buy", reference, "shop", "MAD", 12345);
+        var calendar = new PaymentBusinessCalendar("UTC", "00:00");
+        var first = authorizations.authorize(input, "test-switch", "wallet-first-key-1", calendar);
+        assertThat(first.status()).isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(authorizations.authorize(input, "test-switch", "wallet-other-key-2", calendar)).isEqualTo(first);
+        assertThat(authorizations.authorize(input, "test-switch", "wallet-other-key-2", calendar)).isEqualTo(first);
+        var stored = payments.findByTransactionId("wallet-buy").orElseThrow();
+        assertThat(stored.getChannel()).isEqualTo(PaymentChannel.MOBILE_WALLET);
+        assertThat(stored.getFundingSourceId()).isEqualTo(account);
+        assertThat(available(account)).isEqualByComparingTo("876.55");
+        assertThat(jdbc.queryForList("SELECT reserved_amount FROM limit_usages WHERE card_id=?",
+                BigDecimal.class, stored.getCardId())).hasSize(2)
+                .allSatisfy(amount -> assertThat(amount).isEqualByComparingTo("123.45"));
+        verifyNoInteractions(verification);
+    }
+
+    private String walletReference(UUID account) {
+        return jdbc.queryForObject("SELECT card_reference FROM cards WHERE account_id=?", UUID.class, account).toString();
+    }
+
+    private AuthorizationRequest wallet(String id, String reference, String merchant, String currency, long cents) {
+        return new AuthorizationRequest(id, cents, currency, merchant, PaymentChannel.MOBILE_WALLET,
+                null, null, null, null, reference);
+    }
+
+    @Test
+    void walletRejectsChangedBusinessFieldsAndAnotherCaller() {
+        UUID account = fundedCard();
+        UUID other = fundedCard();
+        String ref = walletReference(account);
+        String id = "wallet-conflict";
+        var calendar = new PaymentBusinessCalendar("UTC", "00:00");
+        var input = wallet(id, ref, "shop", "MAD", 100);
+        var decision = authorizations.authorize(input, "test-switch", "wallet-conflict-1", calendar);
+        for (var changed : java.util.List.of(wallet(id, ref, "shop", "MAD", 101),
+                wallet(id, ref, "other", "MAD", 100), wallet(id, ref, "shop", "EUR", 100),
+                wallet(id, walletReference(other), "shop", "MAD", 100))) {
+            assertThatThrownBy(() -> authorizations.authorize(changed, "test-switch", "wallet-conflict-2", calendar))
+                    .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+        }
+        assertThatThrownBy(() -> authorizations.authorize(input, "another-switch", "wallet-conflict-3", calendar))
+                .isInstanceOf(IdempotencyService.IdempotencyConflictException.class);
+        assertThat(authorizations.authorize(input, "test-switch", "wallet-conflict-2", calendar)).isEqualTo(decision);
+        assertThat(available(account)).isEqualByComparingTo("999");
+        assertThat(available(other)).isEqualByComparingTo("1000");
+    }
+
+    @Test
+    void walletRefusesInsufficientBalanceAndReplaysWithoutReservation() {
+        UUID account = fundedCard();
+        var input = wallet("wallet-refusal", walletReference(account), "shop", "MAD", 100001);
+        var calendar = new PaymentBusinessCalendar("UTC", "00:00");
+        var decision = authorizations.authorize(input, "test-switch", "wallet-refusal-01", calendar);
+        assertThat(decision.reason()).isEqualTo(PaymentDecisionReason.INSUFFICIENT_FUNDS);
+        assertThat(authorizations.authorize(input, "test-switch", "wallet-refusal-02", calendar)).isEqualTo(decision);
+        assertThat(available(account)).isEqualByComparingTo("1000");
+    }
+
+    @Test
+    void invalidWalletReferenceCannotReachFinancialProcessing() {
+        var calendar = new PaymentBusinessCalendar("UTC", "00:00");
+        var malformed = wallet("wallet-invalid", "not-a-reference", "shop", "MAD", 100);
+        var absent = wallet("wallet-invalid", UUID.randomUUID().toString(), "shop", "MAD", 100);
+        assertThatThrownBy(() -> authorizations.authorize(malformed, "test-switch", "wallet-invalid-01", calendar))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> authorizations.authorize(absent, "test-switch", "wallet-invalid-01", calendar))
+                .isInstanceOf(PaymentAuthorizationService.InstrumentUnavailable.class);
+        assertThat(payments.findByTransactionId("wallet-invalid")).isEmpty();
+    }
+
+    @Test
+    void newKeyRestoresInitialOtpDecisionEvenAfterCancellation() {
+        UUID account = fundedCard();
+        var initial = authorize("otp-replay", PaymentChannel.ONLINE);
+        transactions.executeWithoutResult(status -> payments.findByTransactionId("otp-replay").orElseThrow()
+                .markCancelled(PaymentDecisionReason.ISSUER_TIMEOUT, NOW));
+        assertThat(authorize("otp-replay", PaymentChannel.ONLINE, 60000, "otp-replay-new-key")).isEqualTo(initial);
+        assertThat(initial.reason()).isEqualTo(PaymentDecisionReason.OTP_REQUIRED);
+        assertThat(payments.findByTransactionId("otp-replay").orElseThrow().getStatus()).isEqualTo(PaymentStatus.ANNULEE);
+        assertThat(available(account)).isEqualByComparingTo("1000");
+    }
+
+    @Test
+    void httpRequestReplaysOriginalDecisionWithoutAnotherReservation() throws Exception {
+        UUID account = fundedCard();
+        var controller = new PaymentAuthorizationController(authorizations,
+                Optional.of(new PaymentBusinessCalendar("UTC", "00:00")));
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller)
+                .setControllerAdvice(new ma.cartati.issuer.exception.IssuerExceptionHandler()).build();
+        var principal = org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated(
+                new PaymentAuthorizationController.SwitchPrincipal("test-switch"), null, java.util.List.of());
+        String body = """
+                {"transactionId":"http-buy","amount":50001,"currency":"MAD","merchantId":"shop",
+                 "channel":"TERMINAL","bin":"12345678","last4":"1234","encryptedCardData":"test-envelope",
+                 "encryptionKeyId":"test-key"}
+                """;
+        var request = org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/authorizations")
+                .principal(principal).contentType("application/json").content(body)
+                .header("Idempotency-Key", "http-test-request-1").header("X-Correlation-ID", "http-test");
+        var response = mvc.perform(request).andReturn().getResponse();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(response.getContentAsString()).contains("AUTORISEE").doesNotContain("test-envelope");
+        assertThat(mvc.perform(request).andReturn().getResponse().getContentAsString())
+                .isEqualTo(response.getContentAsString());
+        request.with(r -> { r.removeHeader("Idempotency-Key"); r.addHeader("Idempotency-Key", "http-test-request-2"); return r; });
+        var retry = mvc.perform(request).andReturn().getResponse();
+        assertThat(retry.getStatus()).isEqualTo(200);
+        assertThat(retry.getContentAsString()).isEqualTo(response.getContentAsString());
+        assertThat(mvc.perform(request.content(body.replace("50001", "50002"))).andReturn()
+                .getResponse().getStatus()).isEqualTo(409);
+        assertThat(available(account)).isEqualByComparingTo("499.99");
+        var cardId = payments.findByTransactionId("http-buy").orElseThrow().getCardId();
+        assertThat(jdbc.queryForList("SELECT reserved_amount FROM limit_usages WHERE card_id=?",
+                BigDecimal.class, cardId)).hasSize(2).allSatisfy(amount -> assertThat(amount).isEqualByComparingTo("500.01"));
+    }
+
+    @Test
+    void onlineWaitsWithoutHoldingFunds() {
+        UUID account = fundedCard();
+        var decision = authorize("online", PaymentChannel.ONLINE);
+        assertThat(decision.status()).isEqualTo(PaymentStatus.EN_ATTENTE);
+        assertThat(decision.reason()).isEqualTo(PaymentDecisionReason.OTP_REQUIRED);
+        var payment = payments.findByTransactionId("online").orElseThrow();
+        assertThat(reservations.findByPaymentTransactionId(payment.getId())).isEmpty();
+        assertThat(available(account)).isEqualByComparingTo("1000");
+    }
+
+    private BigDecimal available(UUID account) {
+        return transactions.execute(status -> entities.find(BankAccount.class, account).getAvailableBalance());
+    }
+
+    @Test
+    void rollbackRemovesDecisionReservationUsageAndReplayBeforeRetry() {
+        UUID account = fundedCard();
+        String id = "rollback-payment";
+        var first = transactions.execute(status -> {
+            var decision = authorize(id, PaymentChannel.TERMINAL);
+            assertThat(decision.status()).isEqualTo(PaymentStatus.AUTORISEE);
+            entities.flush();
+            var payment = payments.findByTransactionId(id).orElseThrow();
+            assertThat(reservations.findByPaymentTransactionId(payment.getId())).isPresent();
+            assertThat(entities.find(BankAccount.class, account).getAvailableBalance()).isEqualByComparingTo("400");
+            status.setRollbackOnly();
+            return payment;
+        });
+        assertThat(payments.findByTransactionId(id)).isEmpty();
+        assertThat(reservations.findByPaymentTransactionId(first.getId())).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM limit_usages WHERE card_id=?",
+                Long.class, first.getCardId())).isZero();
+        assertThat(available(account)).isEqualByComparingTo("1000");
+        var retry = authorize(id, PaymentChannel.TERMINAL);
+        assertThat(retry.status()).isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(payments.findByTransactionId(id).orElseThrow().getAuthorizationCode())
+                .isEqualTo(retry.authorizationCode());
+        assertThat(available(account)).isEqualByComparingTo("400");
+    }
+
+    @Test
+    void concurrentWalletAndTerminalShareTheSameAvailableBalance() throws Exception {
+        UUID account = fundedCard();
+        var input = wallet("shared-wallet", walletReference(account), "shop", "MAD", 60000);
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var mobile = pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return authorizations.authorize(input, "test-switch", "shared-wallet-key",
+                        new PaymentBusinessCalendar("UTC", "00:00"));
+            });
+            var terminal = pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return authorize("shared-terminal", PaymentChannel.TERMINAL);
+            });
+            var results = java.util.List.of(mobile.get(30, TimeUnit.SECONDS), terminal.get(30, TimeUnit.SECONDS));
+            assertThat(results).extracting(DecisionResponse::status)
+                    .containsExactlyInAnyOrder(PaymentStatus.AUTORISEE, PaymentStatus.REFUSEE);
+            assertThat(results).extracting(DecisionResponse::reason).contains(PaymentDecisionReason.INSUFFICIENT_FUNDS);
+        }
+        assertThat(available(account)).isEqualByComparingTo("400");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM fund_reservations WHERE funding_source_id=?",
+                Long.class, account)).isEqualTo(1L);
+    }
+
+    @Test
+    void parallelAuthorizationsCannotOverspend() throws Exception {
+        UUID account = fundedCard();
+        var decisions = concurrent("first-buy", "second-buy");
+        assertThat(decisions).extracting(DecisionResponse::status)
+                .containsExactlyInAnyOrder(PaymentStatus.AUTORISEE, PaymentStatus.REFUSEE);
+        assertThat(decisions).extracting(DecisionResponse::reason).contains(PaymentDecisionReason.INSUFFICIENT_FUNDS);
+        assertThat(available(account)).isEqualByComparingTo("400");
+    }
+
+    @Test
+    void parallelReplayWithDifferentKeysReservesOnce() throws Exception {
+        UUID account = fundedCard();
+        var decisions = concurrent("parallel-retry", "parallel-retry", "parallel-retry-new-key");
+        assertThat(decisions.getFirst().status()).isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(decisions.getLast()).isEqualTo(decisions.getFirst());
+        assertThat(available(account)).isEqualByComparingTo("400");
+    }
+
+    @Test
+    void parallelReplayReservesOnce() throws Exception {
+        UUID account = fundedCard();
+        var decisions = concurrent("same-buy", "same-buy");
+        assertThat(decisions.getFirst().status()).isEqualTo(PaymentStatus.AUTORISEE);
+        assertThat(decisions.getLast()).isEqualTo(decisions.getFirst());
+        var payment = payments.findByTransactionId("same-buy").orElseThrow();
+        assertThat(reservations.findByPaymentTransactionId(payment.getId())).isPresent();
+        assertThat(available(account)).isEqualByComparingTo("400");
+    }
+
+    private java.util.List<DecisionResponse> concurrent(String first, String second) throws Exception {
+        return concurrent(first, second, "test-authorization-" + second);
+    }
+
+    private java.util.List<DecisionResponse> concurrent(String first, String second, String secondKey) throws Exception {
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var left = pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return authorize(first, PaymentChannel.TERMINAL);
+            });
+            var right = pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return authorize(second, PaymentChannel.TERMINAL, 60000, secondKey);
+            });
+            return java.util.List.of(left.get(30, TimeUnit.SECONDS), right.get(30, TimeUnit.SECONDS));
+        }
+    }
     private static final PostgreSQLContainer<?> DB = new PostgreSQLContainer<>("postgres:16")
             .withDatabaseName("issuer_core").withPassword(UUID.randomUUID().toString()).withReuse(false);
     private static final String APP = UUID.randomUUID().toString();

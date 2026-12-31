@@ -42,6 +42,10 @@ management:
       show-details: never
 
 issuer:
+  payment:
+    calendar:
+      zone: Africa/Casablanca
+      cutoff: "00:00"
   user-service:
     base-url: ${USER_SERVICE_BASE_URL:http://127.0.0.1:8081}
     connect-timeout: ${USER_SERVICE_CONNECT_TIMEOUT:2s}

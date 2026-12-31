@@ -1,0 +1,254 @@
+package ma.cartati.issuer.payment.service;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import ma.cartati.issuer.card.entity.Card;
+import ma.cartati.issuer.card.entity.VirtualCard;
+import ma.cartati.issuer.card.enums.CardStatus;
+import ma.cartati.issuer.card.enums.CardType;
+import ma.cartati.issuer.card.jwe.JweDecryptionService;
+import ma.cartati.issuer.card.repository.CardRepository;
+import ma.cartati.issuer.funding.repository.FundingSourceRepository;
+import ma.cartati.issuer.idempotency.service.IdempotencyService;
+import ma.cartati.issuer.limit.entity.LimitUsage;
+import ma.cartati.issuer.limit.enums.LimitPeriod;
+import ma.cartati.issuer.limit.repository.LimitUsageRepository;
+import ma.cartati.issuer.payment.dto.request.AuthorizationRequest;
+import ma.cartati.issuer.payment.dto.response.DecisionResponse;
+import ma.cartati.issuer.payment.entity.FundReservation;
+import ma.cartati.issuer.payment.entity.PaymentTransaction;
+import ma.cartati.issuer.payment.enums.PaymentChannel;
+import ma.cartati.issuer.payment.enums.PaymentDecisionReason;
+import ma.cartati.issuer.payment.enums.PaymentStatus;
+import ma.cartati.issuer.payment.repository.FundReservationRepository;
+import ma.cartati.issuer.payment.repository.PaymentTransactionRepository;
+import ma.cartati.issuer.payment.repository.ReversalRepository;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class PaymentAuthorizationService {
+    private final ObjectProvider<JweDecryptionService> verification;
+    private final CardRepository cards;
+    private final FundingSourceRepository sources;
+    private final PaymentTransactionRepository payments;
+    private final ReversalRepository reversals;
+    private final LimitUsageRepository usages;
+    private final FundReservationRepository reservations;
+    private final IdempotencyService idempotency;
+    private final ObjectMapper mapper;
+    private final Clock clock;
+
+    public PaymentAuthorizationService(ObjectProvider<JweDecryptionService> verification, CardRepository cards,
+            FundingSourceRepository sources, PaymentTransactionRepository payments, ReversalRepository reversals,
+            LimitUsageRepository usages, FundReservationRepository reservations, IdempotencyService idempotency,
+            ObjectMapper mapper, @Qualifier("bankAccountClock") Clock clock) {
+        this.verification = verification;
+        this.cards = cards;
+        this.sources = sources;
+        this.payments = payments;
+        this.reversals = reversals;
+        this.usages = usages;
+        this.reservations = reservations;
+        this.idempotency = idempotency;
+        this.mapper = mapper;
+        this.clock = clock;
+    }
+
+    /** Internal only. The caller authenticates the switch and supplies the bank's business calendar. */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public DecisionResponse authorize(AuthorizationRequest input, String switchId, String key, BusinessCalendar calendar) {
+        if (switchId == null || switchId.isBlank() || input.amount() <= 0 || input.currency() == null) {
+            throw new IllegalArgumentException("Invalid authorization context");
+        }
+        UUID cardId = resolveCard(input);
+        // Only the verified internal identifier represents the instrument. Never serialize the incoming DTO.
+        String canonical = json(List.of(input.transactionId(), input.amount(), input.currency(),
+                input.merchantId(), input.channel().name(), cardId.toString()));
+        var request = new IdempotencyService.Request(switchId, "PAYMENT_AUTHORIZATION", "payments",
+                key, canonical, clock.instant());
+        var result = idempotency.executeSerializedInCurrentTransaction(request, () -> {
+            // Lock order: idempotency scope, external transaction, then funding source.
+            payments.lockTransactionId(input.transactionId());
+            var existing = payments.findByTransactionId(input.transactionId());
+            if (existing.isPresent()) {
+                return replay(existing.get(), input, cardId, switchId);
+            }
+            var reversal = reversals.findByTransactionId(input.transactionId());
+            if (reversal.isPresent()) {
+                var cancelled = new DecisionResponse(input.transactionId(), PaymentStatus.ANNULEE,
+                        reversal.get().getReason(), null);
+                return new IdempotencyService.Response(200, json(cancelled));
+            }
+            return new IdempotencyService.Response(200, json(decide(input, cardId, calendar)));
+        });
+        try {
+            return mapper.readValue(result.snapshot(), DecisionResponse.class);
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException("Invalid authorization snapshot");
+        }
+    }
+
+    private UUID resolveCard(AuthorizationRequest input) {
+        if (input.channel() == PaymentChannel.MOBILE_WALLET) {
+            String reference = input.cardReference();
+            if (reference == null || reference.length() != 36 || input.encryptedCardData() != null
+                    || input.bin() != null || input.last4() != null || input.encryptionKeyId() != null) {
+                throw new IllegalArgumentException("Invalid wallet instrument");
+            }
+            UUID id;
+            try {
+                id = UUID.fromString(reference);
+            } catch (IllegalArgumentException invalid) {
+                throw new IllegalArgumentException("Invalid wallet instrument");
+            }
+            if (!id.toString().equalsIgnoreCase(reference)) {
+                throw new IllegalArgumentException("Invalid wallet instrument");
+            }
+            return payments.findWalletCardId(id).orElseThrow(InstrumentUnavailable::new);
+        }
+        if (input.channel() == null || input.cardReference() != null || input.encryptedCardData() == null) {
+            throw new IllegalArgumentException("Card envelope required");
+        }
+        return verification.getObject().verifyCard(input.encryptedCardData(), input.encryptionKeyId(),
+                input.bin(), input.last4()).orElseThrow(InstrumentUnavailable::new);
+    }
+
+    private IdempotencyService.Response replay(PaymentTransaction original, AuthorizationRequest input,
+                                                UUID cardId, String switchId) {
+        if (!cardId.equals(original.getCardId()) || original.getChannel() != input.channel()
+                || !original.getMerchantId().equals(input.merchantId())
+                || !original.getCurrency().equals(input.currency())
+                || original.getAmount().compareTo(BigDecimal.valueOf(input.amount(), 2)) != 0) {
+            throw new IdempotencyService.IdempotencyConflictException();
+        }
+        // Later OTP, capture or cancellation must never change the initial reply.
+        String snapshot = payments.findAuthorizationSnapshot(switchId, input.transactionId())
+                .orElseThrow(IdempotencyService.IdempotencyConflictException::new);
+        return new IdempotencyService.Response(200, snapshot);
+    }
+
+    private DecisionResponse decide(AuthorizationRequest input, UUID cardId, BusinessCalendar calendar) {
+        if (!"MAD".equals(input.currency())) {
+            throw new IllegalArgumentException("Unsupported payment currency");
+        }
+        UUID sourceId = cards.findSourceId(cardId, null).orElseThrow(InstrumentUnavailable::new);
+        var source = sources.findByIdForUpdate(sourceId)
+                .orElseThrow(() -> new IllegalStateException("Missing funding source"));
+        var card = cards.findById(cardId).orElseThrow(InstrumentUnavailable::new);
+        if (card.getStatus() == CardStatus.CLOSED) {
+            throw new InstrumentUnavailable();
+        }
+        if (!sourceId.equals(card.getFundingSourceId())) {
+            throw new IllegalStateException("Card funding source changed");
+        }
+        Instant now = clock.instant();
+        BigDecimal amount = BigDecimal.valueOf(input.amount(), 2);
+        var payment = new PaymentTransaction(input.transactionId(), amount, input.currency(), input.channel(),
+                input.merchantId(), now);
+        payment.associateCard(card);
+        if (card.getStatus() == CardStatus.USED) {
+            throw new SingleUseConflict();
+        }
+        if (card.getStatus() == CardStatus.BLOCKED) {
+            return refuse(payment, PaymentDecisionReason.CARD_BLOCKED);
+        }
+        if (card.isExpiredAt(now)) {
+            return refuse(payment, PaymentDecisionReason.CARD_EXPIRED);
+        }
+        if (card.getStatus() != CardStatus.ACTIVE || !source.isActive()) {
+            throw new UnsupportedOperationException("Unresolved card or funding policy");
+        }
+        if (card.getType() == CardType.VIRTUAL) {
+            checkVirtualCard((VirtualCard) card, payment);
+        }
+        if (source.getAvailableBalance().compareTo(amount) < 0) {
+            return refuse(payment, PaymentDecisionReason.INSUFFICIENT_FUNDS);
+        }
+        var daily = usage(card, LimitPeriod.DAILY, calendar.window(LimitPeriod.DAILY, now), now);
+        var monthly = usage(card, LimitPeriod.MONTHLY, calendar.window(LimitPeriod.MONTHLY, now), now);
+        if (daily.getUsed().add(amount).compareTo(card.getPolicy().getDailyLimit()) > 0
+                || monthly.getUsed().add(amount).compareTo(card.getPolicy().getMonthlyLimit()) > 0) {
+            return refuse(payment, PaymentDecisionReason.LIMIT_EXCEEDED);
+        }
+        if (input.channel() == PaymentChannel.ONLINE) {
+            payment.requireOtp();
+            return DecisionResponse.from(payments.save(payment));
+        }
+
+        source.reserve(amount);
+        daily.reserve(card, amount, now);
+        monthly.reserve(card, amount, now);
+        usages.save(daily);
+        usages.save(monthly);
+        payment.authorize(UUID.randomUUID().toString(), now);
+        var saved = payments.save(payment);
+        reservations.save(new FundReservation(saved, null));
+        return DecisionResponse.from(saved);
+    }
+
+    public static final class InstrumentUnavailable extends RuntimeException {}
+
+    public static final class SingleUseConflict extends RuntimeException {
+        public SingleUseConflict() {
+            super("Single-use card already reserved or consumed");
+        }
+    }
+
+    /** Called under the account lock. A virtual budget spans all business periods. */
+    private void checkVirtualCard(VirtualCard card, PaymentTransaction payment) {
+        if (card.isSingleUse() && (reservations.countUnreleasedForCard(card.getId()) > 0
+                || payments.existsByCardIdAndStatusIn(card.getId(),
+                        List.of(PaymentStatus.AUTORISEE, PaymentStatus.CAPTUREE, PaymentStatus.REMBOURSEE)))) {
+            throw new SingleUseConflict();
+        }
+        if (!card.permitsMerchant(payment.getMerchantId())) {
+            // The Switch contract has no agreed merchant-restriction refusal code yet.
+            throw new UnsupportedOperationException("Virtual merchant restriction");
+        }
+        var committed = payments.committedVirtualBudget(card.getId());
+        if (committed.add(payment.getAmount()).compareTo(card.getMaxAmount()) > 0) {
+            // The cardholder's budget is distinct from the bank's daily and monthly limits.
+            throw new UnsupportedOperationException("Virtual budget exceeded");
+        }
+    }
+
+    private DecisionResponse refuse(PaymentTransaction payment, PaymentDecisionReason reason) {
+        payment.refuse(reason);
+        return DecisionResponse.from(payments.save(payment));
+    }
+
+    private LimitUsage usage(Card card, LimitPeriod period, Window window, Instant now) {
+        if (now.isBefore(window.start()) || !now.isBefore(window.end())) {
+            throw new IllegalArgumentException("Invalid business period");
+        }
+        var usage = usages.findByCardIdAndPeriodTypeAndPeriodStart(card.getId(), period, window.start())
+                .orElseGet(() -> new LimitUsage(card, period, window.start(), window.end(), now));
+        if (!usage.getPeriodEnd().equals(window.end())) {
+            throw new IllegalStateException("Inconsistent business period");
+        }
+        return usage;
+    }
+
+    private String json(Object value) {
+        try {
+            return mapper.writeValueAsString(value);
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException("Authorization serialization failed");
+        }
+    }
+
+    public interface BusinessCalendar {
+        Window window(LimitPeriod period, Instant now);
+    }
+
+    public record Window(Instant start, Instant end) {}
+}
