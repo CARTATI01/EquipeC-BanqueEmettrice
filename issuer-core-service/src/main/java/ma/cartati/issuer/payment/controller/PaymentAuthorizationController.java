@@ -26,7 +26,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 
-/** External API. Security continues to deny this route until Switch authentication is integrated. */
+/** External API restricted to the authenticated Switch. */
 @Hidden
 @RestController
 public class PaymentAuthorizationController {

@@ -1,9 +1,38 @@
 # CFL-76 — Autorisation des paiements
 
 Le Switch appelle `POST /api/authorizations` avec les en-têtes obligatoires
-`Idempotency-Key` et `X-Correlation-ID`. La route reste fermée dans Spring Security
-en attendant l'authentification du Switch. Les tests HTTP avec un appelant simulé
-ne valident pas la communication réelle entre B et C.
+`Idempotency-Key` et `X-Correlation-ID`. Le Switch signe un JWT technique HS256
+pour chaque appel et le transmet dans `Authorization: Bearer <JWT>`.
+
+## Authentification du Switch
+
+La vérification est locale dans Issuer Core. Une signature valide est exigée
+avant le contrôle des claims. Toutes les valeurs suivantes doivent correspondre.
+
+| Claim | Valeur |
+| --- | --- |
+| `iss` | `cartati-switch` |
+| `sub` | `transaction-routing-service` |
+| `aud` | `issuer-core-service` |
+| `role` | `ROLE_SWITCH` |
+| `token_type` | `SERVICE` |
+| `exp` | Obligatoire, durée maximale de 300 secondes depuis `iat` ou durée restante maximale si `iat` absent |
+
+Une requête sans jeton valide reçoit HTTP 401. Un JWT utilisateur signé et
+non expiré reçoit HTTP 403. Le filtre ne délègue jamais ces appels à User Service.
+Il protège les routes POST d'autorisation, capture, reversal et remboursement
+et la lecture GET de la clé de chiffrement. La publication de cette clé reste
+soumise à ses options d'activation. Le contrat B-C indique `/reversal` alors
+que le message de B mentionne `/void`. Aucun alias n'est exposé.
+
+Docker Compose transmet `JWT_SECRET` à Issuer Core. Sans clé, les appels
+techniques sont refusés. Une clé configurée doit faire au moins 32 octets.
+Le mode par défaut utilise les octets UTF-8 du secret. Si B décode le secret
+en Base64, régler `ISSUER_SWITCH_JWT_ENCODING` sur `BASE64` après confirmation.
+Ne jamais transmettre la clé ni un jeton dans un ticket ou un journal.
+La clé symétrique partagée implique que tous ses détenteurs peuvent signer
+des jetons techniques. Prévoir une clé dédiée avec B et le socle.
+Les tests à clé fictive doivent être complétés par un appel réel depuis B.
 
 ## Parcours traités
 

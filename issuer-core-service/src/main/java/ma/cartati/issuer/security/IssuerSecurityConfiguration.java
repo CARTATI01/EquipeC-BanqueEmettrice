@@ -32,6 +32,14 @@ class IssuerSecurityConfiguration {
             @Value("${issuer.card.reveal.enabled:false}") boolean revealEnabled,
             @Value("${issuer.card.reveal.allow-isolated-http:false}") boolean revealHttp) throws Exception {
         var paths = PathPatternRequestMatcher.withDefaults();
+        var switchRoutes = new OrRequestMatcher(
+                paths.matcher(HttpMethod.POST, "/api/authorizations"),
+                paths.matcher(HttpMethod.GET, "/api/card-encryption-keys/current"),
+                paths.matcher(HttpMethod.POST, "/api/transactions/{transactionId}/capture"),
+                paths.matcher(HttpMethod.POST, "/api/transactions/{transactionId}/reversal"),
+                paths.matcher(HttpMethod.POST, "/api/transactions/{transactionId}/refunds"));
+        var switchTokens = new SwitchJwtTokenValidator(environment.getProperty("JWT_SECRET"),
+                environment.getProperty("issuer.switch.jwt.encoding", "UTF-8"), java.time.Clock.systemUTC());
         var readIdentity = paths.matcher(HttpMethod.GET, "/api/clients/{id}/identity");
         var writeIdentity = paths.matcher(HttpMethod.PUT, "/api/clients/{id}/identity");
         var openAccount = paths.matcher(HttpMethod.POST, "/api/accounts");
@@ -98,6 +106,7 @@ class IssuerSecurityConfiguration {
                                 paths.matcher(HttpMethod.GET, "/v3/api-docs/swagger-config")).permitAll();
                     }
                     routes.dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
+                            .requestMatchers(switchRoutes).hasAuthority(SwitchJwtTokenValidator.ROLE)
                             .requestMatchers(paths.matcher(HttpMethod.GET, "/actuator/health")).permitAll()
                             .requestMatchers(auditList, auditDetail).hasRole("ADMIN")
                             .requestMatchers(readIdentity).hasRole("AGENT")
@@ -110,6 +119,8 @@ class IssuerSecurityConfiguration {
                             .hasAnyRole("AGENT", "CLIENT")
                             .anyRequest().denyAll();
                 })
+                .addFilterBefore(new SwitchJwtAuthenticationFilter(switchRoutes, switchTokens, errors),
+                        AnonymousAuthenticationFilter.class)
                 .addFilterBefore(new DelegatedBearerFilter(request -> protectedRoutes.matches(request)
                         || (revealEnabled && (request.isSecure() || revealHttp) && revealRoutes.matches(request)),
                         users, errors), AnonymousAuthenticationFilter.class)

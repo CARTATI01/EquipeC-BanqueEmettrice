@@ -7,7 +7,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-/** The existing deny-all rule covers this route pending a dedicated Switch authorization policy. */
+/** Key publication requires both the publication flags and Switch authentication. */
 @Hidden
 @RestController
 @ConditionalOnProperty(name = {"issuer.card.jwe.enabled", "issuer.card.jwe.publication-enabled"}, havingValue = "true")

@@ -2,7 +2,24 @@ package ma.cartati.issuer.payment.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.MACSigner;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
+import java.time.Instant;
+import java.util.Date;
+import java.util.UUID;
+import ma.cartati.issuer.payment.service.PaymentAuthorizationService;
+import ma.cartati.issuer.payment.dto.response.DecisionResponse;
+import ma.cartati.issuer.payment.enums.PaymentStatus;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import ma.cartati.issuer.IsolatedH2IntegrationTest;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -20,6 +37,86 @@ import org.springframework.test.web.servlet.MockMvc;
 @ActiveProfiles("test")
 class PaymentAuthorizationSecurityTests extends IsolatedH2IntegrationTest {
     @Autowired private MockMvc mvc;
+    @MockitoBean private PaymentAuthorizationService service;
+    private static final String KEY = UUID.randomUUID().toString() + UUID.randomUUID();
+
+    @DynamicPropertySource
+    static void switchKey(DynamicPropertyRegistry properties) {
+        properties.add("JWT_SECRET", () -> KEY);
+        properties.add("issuer.switch.jwt.encoding", () -> "UTF-8");
+    }
+
+    private JWTClaimsSet.Builder claims() {
+        var now = Instant.now();
+        return new JWTClaimsSet.Builder().subject("transaction-routing-service").issuer("cartati-switch")
+                .audience("issuer-core-service").claim("role", "ROLE_SWITCH").claim("token_type", "SERVICE")
+                .issueTime(Date.from(now)).expirationTime(Date.from(now.plusSeconds(300)));
+    }
+
+    private String bearer(JWTClaimsSet.Builder claims, JWSAlgorithm algorithm, String key) throws Exception {
+        var token = new SignedJWT(new JWSHeader(algorithm), claims.build());
+        token.sign(new MACSigner(key));
+        return "Bearer " + token.serialize();
+    }
+
+    @Test
+    void switchReachesAuthorizationWithVerifiedIdentity() throws Exception {
+        when(service.authorize(any(), eq("transaction-routing-service"), eq("request-00000001"), any()))
+                .thenReturn(new DecisionResponse("test-tx", PaymentStatus.AUTORISEE, null, "test-code"));
+        var result = mvc.perform(post("/api/authorizations").contentType("application/json")
+                .header("Authorization", bearer(claims(), JWSAlgorithm.HS256, KEY))
+                .header("X-Correlation-ID", "test-correlation").header("Idempotency-Key", "request-00000001")
+                .content("""
+                        {"transactionId":"test-tx","amount":100,"currency":"MAD","merchantId":"shop",
+                         "channel":"MOBILE_WALLET","cardReference":"00000000-0000-4000-8000-000000000001"}
+                        """)).andReturn();
+        assertThat(result.getResponse().getStatus()).isEqualTo(200);
+        verify(service).authorize(any(), eq("transaction-routing-service"), eq("request-00000001"), any());
+    }
+
+    @Test
+    void rejectsUserAndIncorrectSwitchClaimsBeforeReadingBody() throws Exception {
+        for (var invalid : java.util.List.of(claims().claim("role", "ROLE_CLIENT").claim("token_type", "USER"),
+                claims().claim("token_type", "USER"), claims().claim("role", "ROLE_ADMIN"),
+                claims().issuer("other"), claims().subject("other"), claims().audience("other"),
+                claims().claim("token_type", null))) {
+            var result = mvc.perform(post("/api/authorizations")
+                    .header("Authorization", bearer(invalid, JWSAlgorithm.HS256, KEY))).andReturn();
+            assertThat(result.getResponse().getStatus()).isEqualTo(403);
+            assertThat(result.getHandler()).isNull();
+        }
+        verifyNoInteractions(service);
+    }
+
+    @Test
+    void rejectsInvalidSignaturesDatesAndDuplicateHeaders() throws Exception {
+        for (String invalid : java.util.List.of("Bearer malformed",
+                bearer(claims(), JWSAlgorithm.HS256, KEY + "different"),
+                bearer(claims(), JWSAlgorithm.HS512, KEY),
+                bearer(claims().expirationTime(null), JWSAlgorithm.HS256, KEY),
+                bearer(claims().expirationTime(Date.from(Instant.now().minusSeconds(1))), JWSAlgorithm.HS256, KEY),
+                bearer(claims().expirationTime(Date.from(Instant.now().plusSeconds(600))), JWSAlgorithm.HS256, KEY),
+                bearer(claims().notBeforeTime(Date.from(Instant.now().plusSeconds(60))), JWSAlgorithm.HS256, KEY))) {
+            assertThat(mvc.perform(post("/api/authorizations").header("Authorization", invalid))
+                    .andReturn().getResponse().getStatus()).isEqualTo(401);
+        }
+        String valid = bearer(claims(), JWSAlgorithm.HS256, KEY);
+        assertThat(mvc.perform(post("/api/authorizations").header("Authorization", valid, valid))
+                .andReturn().getResponse().getStatus()).isEqualTo(401);
+        verifyNoInteractions(service);
+    }
+
+    @Test
+    void switchRoutesRejectSignedUserTokens() throws Exception {
+        var user = bearer(claims().claim("role", "ROLE_CLIENT").claim("token_type", "USER"),
+                JWSAlgorithm.HS256, KEY);
+        for (var request : java.util.List.of(get("/api/card-encryption-keys/current"),
+                post("/api/transactions/id/capture"), post("/api/transactions/id/reversal"),
+                post("/api/transactions/id/refunds"))) {
+            assertThat(mvc.perform(request.header("Authorization", user))
+                    .andReturn().getResponse().getStatus()).isEqualTo(403);
+        }
+    }
 
     @Test
     void configuredPeriodsChangeAtMidnightInCasablanca(@Autowired BusinessCalendar calendar) {
@@ -37,10 +134,10 @@ class PaymentAuthorizationSecurityTests extends IsolatedH2IntegrationTest {
     }
 
     @Test
-    void deniesBeforeReadingPayloadUntilSwitchAuthenticationIsConfigured() throws Exception {
+    void missingBearerIsRejectedBeforeReadingPayload() throws Exception {
         var result = mvc.perform(post("/api/authorizations").contentType("application/json")
                 .content("{}")).andReturn();
-        assertThat(result.getResponse().getStatus()).isIn(401, 403);
+        assertThat(result.getResponse().getStatus()).isEqualTo(401);
         assertThat(result.getHandler()).isNull();
     }
 }
