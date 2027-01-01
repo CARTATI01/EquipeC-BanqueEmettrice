@@ -2,11 +2,16 @@
 
 ## Base et périmètre
 
-La base commune observée est `b5458f5` sur `feat/CFL-31-banking-domain`.
-Une branche de travail dédiée peut partir de ce commit validé, sous la
-forme `feat/<ticket-reconciliation>-foundations` dès que la clé Jira
-est confirmée. Aucun changement de branche n'est nécessaire pour relire
-cette livraison.
+La livraison Personne 1 est sur `feat/reconciliation-foundations`, sur la
+base commune `b5458f5`. Référence fonctionnelle `6ad0159`.
+
+| Tickets | Commits | Périmètre |
+| --- | --- | --- |
+| CFL-89, CFL-90 | `05b56b4` | Domaine, persistance et import idempotent |
+| CFL-91 | `700e01c` | Authentification JWT du Switch |
+| CFL-92 | `5d30431` | Orchestration manuelle des batches |
+| CFL-93 | `ddb55f2`, `6ad0159` | Preuves de transport et validation métier |
+| CFL-94 | `675322c` | Journal d'audit et consultation ADMIN |
 
 Le CDC demande la réception du fichier de compensation de fin de journée
 et l'exécution d'un batch. Le contrat B v0.2.1, le brouillon externe C
@@ -41,6 +46,31 @@ classDiagram
         Instant finishedAt
         ReconciliationBatchStatus status
     }
+    class ReconciliationAuditEvent {
+        UUID id
+        Actor actor
+        UUID actorId
+        AuditAction action
+        Resource resource
+        UUID resourceId
+        Instant occurredAt
+        AuditOutcome outcome
+        Reason reason
+    }
+    class ReconciliationBatchEngine {
+        <<interface>>
+        +execute(Execution execution) void
+    }
+    class CompensationIntegrityDecoder {
+        <<interface>>
+        +decode(byte[] envelope) Evidence
+    }
+    ReconciliationBatchService ..> ReconciliationBatchEngine
+    ReconciliationBatchService ..> ReconciliationBatch
+    CompensationIntegrityService ..> CompensationIntegrityDecoder
+    CompensationIntegrityService ..> CompensationFile
+    ReconciliationAuditWriter ..> ReconciliationAuditEvent
+    ReconciliationAuditReadService ..> ReconciliationAuditEvent
     CompensationFile "1" *-- "0..*" CompensationEntry
     CompensationFile "1" <-- "0..*" ReconciliationBatch
 ```
@@ -56,7 +86,7 @@ classDiagram
   ou de transaction restent dans le fichier. Les identifiants reçus ne
   sont ni convertis en UUID ni normalisés.
 - `CompensationEntry.Input` reçoit un BigDecimal en unité monétaire.
-  Le futur mapper convertira le long contractuel par `BigDecimal.valueOf(cents, 2)`.
+  `CompensationImportService` convertit le long contractuel par `BigDecimal.valueOf(cents, 2)`.
   La conversion vers BIGINT est exacte. Une fraction de centime, un dépassement
   ou un montant négatif sont refusés. Le zéro et les devises de trois caractères
   restent représentables conformément aux schémas.
@@ -66,8 +96,10 @@ classDiagram
   s'appliquent à une entité chargée dans une transaction et protégée par
   la version optimiste. L'association JPA doit être lue avant la fin de
   la transaction. Aucun mécanisme d'arbitrage de planification n'est activé.
-- Les nouveaux fichiers démarrent en RECEIVED, puis sont VALIDATED ou
-  REJECTED. Un batch démarre en PENDING, passe à RUNNING et se termine
+- Les nouveaux fichiers démarrent en RECEIVED. Une preuve complète
+  permet de les valider. Une preuve refusée laisse le fichier dans son
+  état courant et produit un événement d'audit de rejet. Un batch démarre
+  en PENDING, passe à RUNNING et se termine
   en COMPLETED ou FAILED. Les dates d'exécution sont conservées.
   L'orchestrateur persiste PENDING puis RUNNING avant le résultat terminal.
 
@@ -78,6 +110,24 @@ partiels en fin de transaction. Le rôle applicatif conserve SELECT et
 INSERT, ainsi que l'UPDATE des seules colonnes de cycle de vie. Les
 suppression et la modification du contenu importé sont interdites.
 Les historiques de tentatives de batch sont conservés.
+
+## API et conditions d'accès
+
+| Endpoint | Accès et conditions | Résultat |
+| --- | --- | --- |
+| `POST /api/compensation/files` | JWT technique Switch, profil signé, clé d'idempotence et corrélation. Activation B–C en attente. | `201` avec reçu historique ou `409` en cas de conflit. |
+| `POST /api/reconciliation/batches` | ADMIN actif, `Idempotency-Key`, fichier VALIDATED et un seul moteur disponible. | `202` avec le batch. `409` si fichier non validé, batch actif ou conflit de clé. `503` si moteur indisponible. |
+| `GET /api/reconciliation/batches/{id}` | ADMIN actif et UUID d'un batch existant. | `200` avec son état courant ou `404`. |
+| `GET /api/reconciliation/audit/events` | ADMIN actif. Filtres facultatifs et pagination. | `200` avec `items`, `offset`, `limit`, `hasMore`. |
+| `GET /api/reconciliation/audit/events/{id}` | ADMIN actif et UUID d'un événement. | `200` avec le détail ou `404`. |
+| `GET /actuator/health` | Contrôle de disponibilité du service. | État sans détails d'exploitation. |
+
+Les API métier refusent les paramètres invalides en `400` et les accès
+sans authentification valide en `401`. Un rôle interdit reçoit `403`.
+Les routes ADMIN délèguent l'authentification au User Service et
+échouent en `503` lorsqu'il est indisponible. Swagger documente les
+routes avec le profil `swagger`. Le routage via un Gateway partagé
+doit être vérifié avec le socle avant l'essai interservices.
 
 ## Réception HTTP de compensation
 
@@ -255,7 +305,7 @@ Le profil docker utilise la base `reconciliation` et les rôles
 `reconciliation_app` et `reconciliation_flyway` existants. Flyway charge
 `classpath:db/migration,classpath:db/postgresql`. Hibernate valide le
 schéma. Les profils local et test H2 utilisent uniquement les migrations
-communes. V1 à V6 sont propres à Reconciliation Service et indépendantes
+communes (V1, V3, V5 et V7). V1 à V8 sont propres à Reconciliation Service et indépendantes
 des versions Flyway d'Issuer Core.
 
 `reconciliation.business-day.cutoff` vaut `00:00` par défaut.
@@ -301,6 +351,79 @@ Le contrat partagé reste inchangé.
   de 100 éléments. `from` est inclusif et `to` exclusif. Pour avancer,
   augmenter l'offset du nombre d'éléments reçus si `hasMore` vaut true.
 
+## Démarrer et tester
+
+Prérequis locaux : Java 21 et Maven. Démarrer Docker pour PostgreSQL
+Testcontainers. Depuis la racine :
+
 ```powershell
+mvn -pl reconciliation-service spring-boot:run "-Dspring-boot.run.profiles=local,swagger" "-Dspring-boot.run.arguments=--eureka.client.enabled=false"
+Invoke-RestMethod http://localhost:8083/actuator/health
+```
+
+Exécuter la commande de contrôle dans un autre terminal.
+Pour essayer la lecture d'audit, ouvrir
+[`/swagger-ui.html`](http://localhost:8083/swagger-ui.html), utiliser
+**Authorize** avec un Bearer d'ADMIN actif, puis appeler la liste et le
+détail si un UUID est disponible. En local, le User Service est attendu
+à `http://localhost:8081`. Utiliser des comptes fictifs et ne conserver
+les jetons ni dans la documentation ni dans les traces.
+
+En Docker, les bases et les rôles doivent déjà être provisionnés.
+Le Compose rattache Reconciliation à PostgreSQL et Eureka. Pour tester
+les routes ADMIN, démarrer aussi le User Service du socle.
+
+```powershell
+docker compose config --quiet
+docker compose up -d --build reconciliation-service
+Invoke-RestMethod http://localhost:8083/actuator/health
+```
+
+| Variable d'environnement | Rôle |
+| --- | --- |
+| `SPRING_PROFILES_ACTIVE` | `local,swagger` pour H2 ou `docker` pour PostgreSQL. Ajouter `swagger` via un overlay privé en Docker si nécessaire. |
+| `SERVER_PORT` | Port du service, `8083` par défaut. |
+| `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` | En Docker, base `reconciliation` et rôle `reconciliation_app`, fournis par Compose. |
+| `RECONCILIATION_DB_PASSWORD` | Secret Compose injecté dans `SPRING_DATASOURCE_PASSWORD`. |
+| `SPRING_FLYWAY_USER`, `RECONCILIATION_FLYWAY_PASSWORD` | Rôle `reconciliation_flyway` et secret Compose injecté dans `SPRING_FLYWAY_PASSWORD`. |
+| `EUREKA_URL`, `USER_SERVICE_BASE_URL` | URL d'Eureka et URL interne de User Service en Docker. |
+| `CLEARING_HMAC_SECRET` | Clé dédiée au fichier signé, séparée de tout secret JWT. À fournir uniquement pour le profil signé convenu. |
+| `SPRING_APPLICATION_JSON` | Moyen de fournir au processus les propriétés exactes détaillées plus haut, dont `reconciliation.switch-jwt.*` et `reconciliation.compensation.integrity.*`. Utiliser une configuration privée pour les valeurs sensibles. |
+
+Le Compose de base ne transmet pas automatiquement les paramètres
+optionnels Switch et HMAC du shell au conteneur. Les injecter via un
+overlay privé lors des essais autorisés. Garder les secrets et leurs
+fichiers hors du dépôt.
+
+```powershell
+mvn -pl reconciliation-service test
 mvn -pl reconciliation-service "-Dreconciliation.postgres.tests=true" "-Dapi.version=1.44" test
 ```
+
+La seconde commande inclut les tests PostgreSQL 16 isolés et applique
+V1 à V8. Référence à `6ad0159` : **37 tests réussis**, dont **17 PostgreSQL**,
+sans échec ni test ignoré. Les essais HTTP utilisent MockMvc avec des
+doubles aux frontières externes. Cette référence ne valide pas un
+échange avec le véritable Switch ni un parcours via le Gateway.
+
+## Points de raccordement pour le binôme
+
+| Composant | Utilisation |
+| --- | --- |
+| `ReconciliationBatchEngine.execute(Execution)` | Fournir un bean unique. La demande contient `batchId`, `compensationFileId` (UUID interne), `fileId` (référence Switch) et `businessDate`. Exécution hors transaction d'orchestration. Retour normal après commit des résultats, exception pour signaler un échec. L'orchestrateur persiste l'état terminal et son audit. |
+| `CompensationFileRepository.findByFileId` | Retrouver le fichier et son état. Réserver `findByFileIdForUpdate` aux écritures transactionnelles existantes. |
+| `CompensationEntryRepository.findByFile_FileIdOrderByPositionAsc` | Consommer les tranches dans l'ordre de réception. Préserver les doublons et comparer les identifiants exacts. |
+| `ReconciliationBatchRepository.findById` et `findByFile_FileIdOrderByCreatedAtDescIdDesc` | Lire l'exécution et son historique pour les écarts et les rapports. |
+| `BusinessDayProperties.closesAt` et `graceEndsAt` | Obtenir les bornes UTC de la journée métier pour les traitements futurs. |
+| `CompensationIntegrityDecoder` et `CompensationIntegrityService.validate` | Raccorder le format de preuve signé après accord B–C. Réutiliser la transition atomique existante. |
+| `ReconciliationAuditWriter.record` | Journaliser une future opération validée dans sa transaction, avec actions et motifs contrôlés. Les événements de fin de batch sont déjà gérés par l'orchestrateur. |
+
+Le moteur, les appels Issuer Core, les anomalies, leurs résolutions et
+les rapports relèvent du binôme. La planification automatique et la
+reprise d'un batch interrompu restent à raccorder. Avec B, confirmer
+l'issuer et le sujet JWT exacts, le provisionnement et la rotation des
+deux secrets distincts, la fenêtre de fraîcheur, le format signé des
+déclarations et les métadonnées des opérations tardives. Un essai B–C
+devra vérifier les preuves sur les octets réellement transmis, le reçu
+historique sur rejeu, le conflit `409` et la remise d'un fichier
+VALIDATED au moteur.

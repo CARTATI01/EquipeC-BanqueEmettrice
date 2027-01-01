@@ -325,22 +325,35 @@ avant le raccordement monétique. Les motifs d'audit sont des codes internes.
 
 ## Reconciliation Service
 
-Le service de rapprochement se trouve dans [`reconciliation-service`](./reconciliation-service).
-Il utilise les mêmes commandes Maven et le même fonctionnement par profils :
-H2 en profil `local`, PostgreSQL en profil `docker`.
+Le [guide de transmission Reconciliation](./docs/reconciliation-foundations.md)
+décrit les API, la configuration, les règles métier et les interfaces à
+raccorder au moteur. Le service écoute par défaut sur le port `8083`.
 
-Depuis le dossier `reconciliation-service` :
+Depuis la racine, démarrer une instance locale H2 avec Swagger :
 
-```shell
-mvn spring-boot:run
-mvn test
+```powershell
+mvn -pl reconciliation-service spring-boot:run "-Dspring-boot.run.profiles=local,swagger" "-Dspring-boot.run.arguments=--eureka.client.enabled=false"
+Invoke-RestMethod http://localhost:8083/actuator/health
 ```
 
-Pour construire l’image Docker :
+[Swagger UI](http://localhost:8083/swagger-ui.html) et
+[`/v3/api-docs`](http://localhost:8083/v3/api-docs) sont disponibles avec
+le profil `swagger`. La consultation d'audit et des batches exige un
+Bearer d'ADMIN actif et un User Service accessible. L'import Switch est
+désactivé par défaut. Le lancement d'un batch exige un fichier validé
+et un moteur raccordé.
 
-```shell
-docker build -t reconciliation-service ./reconciliation-service
+En Docker, utiliser le profil `docker` et la base provisionnée
+`reconciliation` avec ses rôles applicatif et Flyway distincts.
+Les détails de configuration et les commandes de démarrage figurent
+dans le guide. Pour exécuter la suite isolée avec Docker et Java 21 :
+
+```powershell
+mvn -pl reconciliation-service "-Dreconciliation.postgres.tests=true" "-Dapi.version=1.44" test
 ```
+
+Dernière référence sur les sources CFL-93 à `6ad0159`, **37 tests réussis**,
+dont **17 sur PostgreSQL 16 Testcontainers**, sans échec ni test ignoré.
 
 ### User Service et isolation des trois bases
 
