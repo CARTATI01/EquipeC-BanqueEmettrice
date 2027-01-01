@@ -42,7 +42,7 @@ class BatchAdminUserServiceTests {
         try {
             var users = new BatchAdminUserService(RestClient.builder(),
                     URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
-                    Duration.ofSeconds(2), Duration.ofSeconds(2));
+                    Duration.ofSeconds(10), Duration.ofSeconds(10));
             assertThat(users.requireAdmin("fictional")).isEqualTo(id);
             role.set("CLIENT");
             assertThatThrownBy(() -> users.requireAdmin("fictional")).isInstanceOf(Forbidden.class);

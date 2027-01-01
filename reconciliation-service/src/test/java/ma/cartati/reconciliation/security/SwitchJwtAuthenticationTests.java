@@ -37,7 +37,8 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
-@WebMvcTest(controllers = CompensationImportController.class, properties = "reconciliation.switch-jwt.enabled=true")
+@WebMvcTest(controllers = CompensationImportController.class,
+        properties = {"reconciliation.switch-jwt.enabled=true", "reconciliation.compensation.integrity.http-enabled=true"})
 @Import({CompensationSecurityConfiguration.class, SwitchJwtConfiguration.class})
 class SwitchJwtAuthenticationTests {
     private static final String ISSUER = "fictitious-switch";
@@ -47,6 +48,7 @@ class SwitchJwtAuthenticationTests {
 
     @Autowired MockMvc mvc;
     @MockitoBean CompensationImportService imports;
+    @MockitoBean ma.cartati.reconciliation.compensation.service.CompensationIntegrityService integrity;
 
     @DynamicPropertySource
     static void configuration(DynamicPropertyRegistry properties) {
@@ -145,6 +147,9 @@ class SwitchJwtAuthenticationTests {
                 .header("Authorization", "Bearer " + token)
                 .header("Idempotency-Key", IDEMPOTENCY_KEY)
                 .header("X-Correlation-ID", "fictional-correlation")
+                .header("X-Switch-Timestamp", "2026-12-30T12:00:00Z")
+                .header("X-Switch-Checksum", "fictional-checksum")
+                .header("X-Switch-Signature", "fictional-signature")
                 .content("{\"fileId\":\"fixture\",\"businessDate\":\"2026-12-30\",\"entries\":[]}");
     }
 }

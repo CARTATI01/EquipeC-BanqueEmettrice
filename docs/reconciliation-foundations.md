@@ -132,6 +132,73 @@ L'essai réel devra utiliser un jeton émis par le microservice B confirmé.
 Le checksum de transport et la signature HMAC du fichier restent des
 sujets séparés de la signature JWT.
 
+### CFL-93 — Intégrité HTTP et validation interne
+
+Le profil complémentaire validé par B conserve le JSON partagé et
+ajoute trois en-têtes, chacun fourni une seule fois :
+
+| En-tête | Vérification |
+| --- | --- |
+| `X-Switch-Checksum` | SHA-256 du corps HTTP exact, encodé en Base64 |
+| `X-Switch-Signature` | HMAC-SHA256 de `timestamp + "." + rawJsonBody`, encodé en Base64 |
+| `X-Switch-Timestamp` | Horodatage ISO-8601 UTC terminé par `Z`, repris tel quel dans le HMAC |
+
+L'application authentifie le JWT, lit le corps en octets, vérifie les
+deux preuves, puis désérialise le JSON. Un changement même purement
+typographique exige de recalculer les preuves. Le rejeu métier continue
+à être comparé sur le contenu décodé. Un rejet ne réserve aucune clé
+d'idempotence et n'insère aucun fichier.
+
+`CLEARING_HMAC_SECRET` configure la clé dédiée, indépendante du secret
+JWT. C attend une valeur Base64 correspondant à au moins 32 octets.
+L'encodage de la clé au provisionnement reste à vérifier avec B.
+Le JWT conserve HS256, l'audience `reconciliation-service`, le rôle
+`ROLE_SWITCH` et `token_type=SERVICE`. Fixer un seul `sub` exact avec B,
+entre `compensation-service` et `transaction-routing-service`.
+
+Garder `reconciliation.switch-jwt.enabled`,
+`reconciliation.compensation.integrity.enabled` et
+`reconciliation.compensation.integrity.http-enabled` désactivés par
+défaut. Lorsque le JWT Switch est activé, l'import refuse une demande
+sans profil HTTP signé. Le profil HTTP signé exige le vérificateur
+configuré. Confirmer aussi avec B la fenêtre de fraîcheur, la rotation
+du secret et le transport des totaux et du nombre de lignes avant
+l'activation externe. Le code contrôle la forme UTC de l'horodatage
+sans imposer de fenêtre temporelle non convenue.
+
+`CompensationIntegrityDecoder` est le futur adaptateur du format B–C.
+Il devra produire les octets vérifiables et lier le contenu décodé
+aux octets authentifiés. Le nombre de lignes et les totaux déclarés
+doivent aussi être protégés par la signature. Avant le raccordement,
+faire confirmer les champs et leur emplacement, les octets couverts
+par chaque preuve, la canonicalisation, l'encodage des preuves, les
+totaux par devise, le fichier vide et les modalités de rotation.
+Les encodages des fixtures du validateur interne sont locaux aux tests.
+
+Le composant interne compare un SHA-256 et un HMAC-SHA-256 sur les octets
+fournis par l'adaptateur. Il requiert
+`reconciliation.compensation.integrity.enabled=true` et une clé dédiée
+`reconciliation.compensation.integrity.secret-base64` d'au moins 32 octets
+après décodage, distincte de tout secret JWT. Le profil par défaut
+laisse la vérification désactivée et aucun adaptateur B–C n'est
+fourni en production.
+
+`CompensationIntegrityService.validate` vérifie le nombre de lignes,
+recalcule les totaux CAPTURE et REFUND en centimes par devise sans
+débordement, puis compare le contenu authentifié au contenu immuable
+importé. Les doublons contribuent au compte et aux totaux. Pour un fichier
+vide, le port interne attend zéro ligne et une carte des totaux vide. La
+transition vers VALIDATED se fait sous verrou dans une transaction.
+Une preuve invalide laisse le fichier RECEIVED, ce qui permet une
+nouvelle tentative fiable sans autoriser de batch. Le reçu HTTP initial
+reste RECEIVED lors d'un rejeu d'import. Aucune preuve, clé ou valeur
+intermédiaire n'est persistée ou journalisée par ce service.
+
+Le profil d'en-têtes ne fournit pas de nombre de lignes ni de totaux
+déclarés. L'import signé reste au statut RECEIVED. Le passage à VALIDATED
+reste réservé au validateur complet qui reçoit ces preuves via son port
+interne. Aucun changement de schéma n'est nécessaire.
+
 ## Configuration et points ouverts
 
 ### Orchestration des batches
@@ -188,10 +255,10 @@ pour l'orchestration future. Elles ne déclenchent aucune tâche et ne
 classent aucune ligne en opération tardive.
 
 La simulation accepte explicitement les fichiers avec `entries: []`.
-Le checksum de transport SHA-256, la signature HMAC, les totaux, les
-dates d'origine des opérations tardives et la configuration effective
-du Bearer interservices restent soumis à validation. Aucun de ces
-champs n'a été ajouté au contrat partagé.
+Le profil signé applique le checksum et la signature décrits ci-dessus.
+Les totaux déclarés, les dates d'origine des opérations tardives et
+la configuration effective du Bearer restent à confirmer avec B.
+Le contrat partagé reste inchangé.
 
 ```powershell
 mvn -pl reconciliation-service "-Dreconciliation.postgres.tests=true" "-Dapi.version=1.44" test

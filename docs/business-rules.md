@@ -20,6 +20,15 @@ partagé restent à valider avec le Switch. L'adaptateur HS256 est
 désactivé par défaut et la route reste fermée sans cette configuration. Voir le
 [guide et le diagramme des fondations](reconciliation-foundations.md).
 
+**C-REC-05 — Intégrité de la compensation.** Le validateur interne exige
+un checksum SHA-256 et un HMAC-SHA-256 sur des preuves fournies par un
+adaptateur de confiance. Il vérifie le contenu importé, le nombre de lignes
+et les totaux CAPTURE et REFUND par devise, doublons compris. Une preuve
+invalide ne fait pas passer le fichier à VALIDATED. Aucun batch n'est admis
+sur cette base. Le profil HTTP vérifie le corps brut et la signature
+horodatée avant désérialisation. Son activation externe et le format
+des totaux déclarés restent à finaliser avec B.
+
 ## Exigences communes du cahier des charges
 
 | ID | Description | Acteurs | Préconditions | Comportement | Refus ou exception | État et tests |

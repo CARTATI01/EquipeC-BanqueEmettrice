@@ -17,6 +17,7 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 @RestControllerAdvice(assignableTypes = {CompensationImportController.class, ReconciliationBatchController.class})
 public class CompensationImportErrors {
     @ExceptionHandler({MethodArgumentNotValidException.class, HttpMessageNotReadableException.class,
+            ma.cartati.reconciliation.compensation.service.InvalidCompensationIntegrity.class,
             IllegalArgumentException.class, org.springframework.web.method.annotation.MethodArgumentTypeMismatchException.class})
     ResponseEntity<Error> invalid() {
         return error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "Requête de compensation invalide");

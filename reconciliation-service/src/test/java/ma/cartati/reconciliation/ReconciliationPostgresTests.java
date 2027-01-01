@@ -8,6 +8,13 @@ import java.sql.DriverManager;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
+import ma.cartati.reconciliation.compensation.dto.CompensationImportRequest;
+import ma.cartati.reconciliation.compensation.enums.CompensationFileStatus;
+import ma.cartati.reconciliation.compensation.service.CompensationIntegrityDecoder;
+import ma.cartati.reconciliation.compensation.service.CompensationIntegrityService;
+import ma.cartati.reconciliation.compensation.service.IntegrityFixtures;
+import ma.cartati.reconciliation.compensation.service.InvalidCompensationIntegrity;
 import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
@@ -62,6 +69,8 @@ class ReconciliationPostgresTests {
     @Autowired JdbcTemplate jdbc;
     @Autowired PlatformTransactionManager transactions;
     @Autowired MockMvc mvc;
+    @Autowired CompensationIntegrityService integrity;
+    @MockitoBean CompensationIntegrityDecoder integrityDecoder;
     @MockitoBean CompensationSwitchAuthenticator switchAuthenticator;
     @MockitoSpyBean CompensationImportKeyRepository importKeys;
     @MockitoBean ma.cartati.reconciliation.integration.client.BatchAdminUserService batchAdmins;
@@ -69,6 +78,9 @@ class ReconciliationPostgresTests {
 
     @DynamicPropertySource
     static void postgres(DynamicPropertyRegistry properties) throws Exception {
+        properties.add("reconciliation.compensation.integrity.enabled", () -> "true");
+        properties.add("reconciliation.compensation.integrity.http-enabled", () -> "true");
+        properties.add("CLEARING_HMAC_SECRET", IntegrityFixtures::secret);
         DB.start();
         try (var connection = DriverManager.getConnection(DB.getJdbcUrl(), DB.getUsername(), DB.getPassword());
                 var statement = connection.createStatement()) {
@@ -85,6 +97,82 @@ class ReconciliationPostgresTests {
         properties.add("spring.flyway.user", () -> "reconciliation_flyway");
         properties.add("spring.flyway.password", () -> FLYWAY_PASSWORD);
         properties.add("spring.flyway.locations", () -> "classpath:db/migration,classpath:db/postgresql");
+    }
+
+    @Test
+    void validatesPersistedRowsAndPreservesTheHistoricalImportReceipt() throws Exception {
+        authorizeSwitch();
+        String id = "integrity-duplicate";
+        String key = "integrity-import-01";
+        String payload = payload(id, "[%s,%s]".formatted(jsonEntry(7), jsonEntry(7)));
+        mvc.perform(importRequest(payload, key)).andExpect(status().isCreated());
+        var request = integrityRequest(id, 7, 7);
+        when(integrityDecoder.decode(any(byte[].class))).thenReturn(IntegrityFixtures.evidence(request, 2,
+                IntegrityFixtures.captures(14)));
+        assertThat(integrity.validate(id, new byte[0])).isEqualTo(CompensationFileStatus.VALIDATED);
+        assertThat(integrity.validate(id, new byte[0])).isEqualTo(CompensationFileStatus.VALIDATED);
+        assertThat(entries.findByFile_FileIdOrderByPositionAsc(id, PageRequest.of(0, 10))).hasSize(2);
+        mvc.perform(importRequest(payload, key)).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("RECEIVED"));
+
+        String empty = "integrity-empty";
+        mvc.perform(importRequest(payload(empty, "[]"), "integrity-empty-01")).andExpect(status().isCreated());
+        when(integrityDecoder.decode(any(byte[].class))).thenReturn(
+                IntegrityFixtures.evidence(integrityRequest(empty), 0, Map.of()));
+        assertThat(integrity.validate(empty, new byte[0])).isEqualTo(CompensationFileStatus.VALIDATED);
+    }
+
+    @Test
+    void rejectsBadEvidenceAndRollsBackBeforeConcurrentValidation() throws Exception {
+        authorizeSwitch();
+        String id = "integrity-concurrent";
+        mvc.perform(importRequest(payload(id, "[" + jsonEntry(9) + "]"), "integrity-import-02"))
+                .andExpect(status().isCreated());
+        var request = integrityRequest(id, 9);
+        var valid = IntegrityFixtures.evidence(request, 1, IntegrityFixtures.captures(9));
+        var wrongChecksum = valid.checksum().clone();
+        wrongChecksum[0] ^= 1;
+        var wrongMac = valid.signature().clone();
+        wrongMac[0] ^= 1;
+        for (var bad : List.of(
+                new CompensationIntegrityDecoder.Evidence(request, valid.checksumInput(), wrongChecksum,
+                        valid.signatureInput(), valid.signature(), 1, valid.totals()),
+                new CompensationIntegrityDecoder.Evidence(request, valid.checksumInput(), valid.checksum(),
+                        valid.signatureInput(), wrongMac, 1, valid.totals()),
+                IntegrityFixtures.evidence(request, 1, IntegrityFixtures.captures(8)),
+                IntegrityFixtures.evidence(integrityRequest(id, 10), 1, IntegrityFixtures.captures(10)))) {
+            when(integrityDecoder.decode(any(byte[].class))).thenReturn(bad);
+            assertThatThrownBy(() -> integrity.validate(id, new byte[0])).isInstanceOf(InvalidCompensationIntegrity.class);
+            assertThat(files.findByFileId(id).orElseThrow().getStatus()).isEqualTo(CompensationFileStatus.RECEIVED);
+        }
+        when(batchAdmins.requireAdmin("fictional-admin")).thenReturn(UUID.randomUUID());
+        mvc.perform(batchRequest(id, "integrity-blocked-batch")).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("COMPENSATION_FILE_NOT_VALIDATED"));
+        when(integrityDecoder.decode(any(byte[].class))).thenReturn(valid);
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            assertThat(integrity.validate(id, new byte[0])).isEqualTo(CompensationFileStatus.VALIDATED);
+            tx.setRollbackOnly();
+        });
+        assertThat(files.findByFileId(id).orElseThrow().getStatus()).isEqualTo(CompensationFileStatus.RECEIVED);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var start = new CyclicBarrier(2);
+            java.util.concurrent.Callable<CompensationFileStatus> validate = () -> {
+                start.await(10, TimeUnit.SECONDS);
+                return integrity.validate(id, new byte[0]);
+            };
+            var first = workers.submit(validate);
+            var second = workers.submit(validate);
+            assertThat(first.get(20, TimeUnit.SECONDS)).isEqualTo(CompensationFileStatus.VALIDATED);
+            assertThat(second.get(20, TimeUnit.SECONDS)).isEqualTo(CompensationFileStatus.VALIDATED);
+        }
+        assertThat(jdbc.queryForObject("SELECT version FROM compensation_files WHERE file_id = ?", Long.class, id))
+                .isEqualTo(1L);
+    }
+
+    private static CompensationImportRequest integrityRequest(String id, long... amounts) {
+        return new CompensationImportRequest(id, DAY, java.util.Arrays.stream(amounts)
+                .mapToObj(amount -> new CompensationImportRequest.Entry("OP-B", "TX-A", amount, "MAD",
+                        CompensationEntryType.CAPTURE)).toList());
     }
 
     @AfterAll
@@ -334,9 +422,42 @@ class ReconciliationPostgresTests {
         when(switchAuthenticator.authenticate("fictional-switch")).thenReturn(CompensationSwitchAuthenticator.Result.AUTHORIZED);
     }
 
-    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder importRequest(String body, String key) {
+    @Test
+    void verifiesExactHttpBytesAndTimestampBeforeImport() throws Exception {
+        authorizeSwitch();
+        String id = "signed-http";
+        String key = "signed-http-key-001";
+        String body = payload(id, "[]");
+        byte[] raw = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] modified = (" " + body).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        mvc.perform(importRequest(body, key).content(modified)).andExpect(status().isBadRequest());
+        mvc.perform(importRequest(body, key).header("X-Switch-Checksum", IntegrityFixtures.checksum(raw)))
+                .andExpect(status().isBadRequest());
+        mvc.perform(signedRequest(raw, key, "2026-12-30T12:00:01Z", IntegrityFixtures.checksum(raw),
+                        IntegrityFixtures.signature("2026-12-30T12:00:00Z", raw)))
+                .andExpect(status().isBadRequest());
+        mvc.perform(signedRequest(raw, key, "2026-12-30T12:00:00Z", IntegrityFixtures.checksum(modified),
+                        IntegrityFixtures.signature("2026-12-30T12:00:00Z", raw)))
+                .andExpect(status().isBadRequest());
+        assertThat(files.findByFileId(id)).isEmpty();
+        mvc.perform(importRequest(body, key)).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("RECEIVED"));
+        mvc.perform(importRequest(" " + body, key)).andExpect(status().isCreated());
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder importRequest(String body, String key)
+            throws java.security.GeneralSecurityException {
+        var raw = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String timestamp = "2026-12-30T12:00:00Z";
+        return signedRequest(raw, key, timestamp, IntegrityFixtures.checksum(raw), IntegrityFixtures.signature(timestamp, raw));
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder signedRequest(
+            byte[] body, String key, String timestamp, String checksum, String signature) {
         return post("/api/compensation/files").contentType("application/json")
                 .header("Authorization", "Bearer fictional-switch").header("Idempotency-Key", key)
+                .header("X-Switch-Timestamp", timestamp).header("X-Switch-Checksum", checksum)
+                .header("X-Switch-Signature", signature)
                 .header("X-Correlation-ID", "fictitious-correlation").content(body);
     }
 
