@@ -260,6 +260,36 @@ Les totaux déclarés, les dates d'origine des opérations tardives et
 la configuration effective du Bearer restent à confirmer avec B.
 Le contrat partagé reste inchangé.
 
+### CFL-94 — Journal d'audit
+
+- V7 crée `reconciliation_audit_events` et son index chronologique. V8
+  réserve au rôle `reconciliation_app` les droits SELECT et INSERT.
+  Le rôle Flyway demeure propriétaire de la table. Les permissions d'un
+  administrateur PostgreSQL relèvent de l'exploitation.
+- Le premier import, la transition vers VALIDATED et l'admission d'un
+  batch écrivent leur audit dans la même transaction que l'opération.
+  Un rejeu réussi conserve le reçu ou le batch existant et n'insère pas
+  de second audit de succès. Un échec d'écriture de l'audit entraîne le rollback.
+- Un contrôle d'intégrité rejeté laisse le fichier dans son état initial.
+  Le refus d'admission d'un batch est tracé après rollback. Les événements
+  de fin et d'échec sont écrits avec la transition terminale pilotée par
+  l'orchestrateur. Le moteur du binôme conserve son interface existante.
+- Le journal utilise l'UUID de l'ADMIN issu du User Service ou une
+  identité technique contrôlée SWITCH ou SYSTEM. Les ressources utilisent
+  des UUID internes, absents lorsque la ressource n'a pas pu être identifiée.
+  Les actions et motifs sont limités à des enums. Aucun corps, token, mot
+  de passe, checksum, signature ou clé ne figure dans le journal.
+- `ReconciliationAuditReadService` contrôle le rôle ADMIN via User Service.
+  Sa lecture est paginée, filtrable par période UTC, acteur, action,
+  ressource et résultat, avec tri décroissant par date et UUID. Les routes
+  d'audit d'Issuer Core sont indépendantes. Reconciliation expose
+  `GET /api/reconciliation/audit/events` et son détail `/{id}`,
+  documentés sous le tag **Reconciliation Audit**. Envoyer le Bearer
+  d'un ADMIN actif. Les réponses portent `Cache-Control: no-store`.
+  La liste accepte `offset=0` et `limit=25` par défaut, avec un maximum
+  de 100 éléments. `from` est inclusif et `to` exclusif. Pour avancer,
+  augmenter l'offset du nombre d'éléments reçus si `hasMore` vaut true.
+
 ```powershell
 mvn -pl reconciliation-service "-Dreconciliation.postgres.tests=true" "-Dapi.version=1.44" test
 ```

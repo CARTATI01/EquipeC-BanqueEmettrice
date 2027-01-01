@@ -1,6 +1,11 @@
 package ma.cartati.reconciliation.compensation.service;
 
 import java.math.BigDecimal;
+import ma.cartati.reconciliation.audit.entity.ReconciliationAuditEvent.Actor;
+import ma.cartati.reconciliation.audit.entity.ReconciliationAuditEvent.Resource;
+import ma.cartati.reconciliation.audit.enums.AuditAction;
+import ma.cartati.reconciliation.audit.enums.AuditOutcome;
+import ma.cartati.reconciliation.audit.service.ReconciliationAuditWriter;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
@@ -24,9 +29,11 @@ public class CompensationImportService {
     private final CompensationFileRepository files;
     private final CompensationImportKeyRepository keys;
     private final TransactionTemplate transaction;
+    private final ReconciliationAuditWriter audit;
 
     public CompensationImportService(CompensationFileRepository files, CompensationImportKeyRepository keys,
-            PlatformTransactionManager transactions) {
+            PlatformTransactionManager transactions, ReconciliationAuditWriter audit) {
+        this.audit = audit;
         this.files = files;
         this.keys = keys;
         transaction = new TransactionTemplate(transactions);
@@ -72,6 +79,8 @@ public class CompensationImportService {
                             BigDecimal.valueOf(entry.amount(), 2), entry.currency(), entry.type()))
                     .toList();
             file = files.saveAndFlush(new CompensationFile(request.fileId(), request.businessDate(), entries, Instant.now()));
+            audit.record(Actor.SWITCH, null, AuditAction.FILE_IMPORTED, Resource.COMPENSATION_FILE,
+                    file.getId(), AuditOutcome.SUCCESS, null);
         }
         keys.insert(key, file.getId(), hash);
         return receipt(file.getFileId());

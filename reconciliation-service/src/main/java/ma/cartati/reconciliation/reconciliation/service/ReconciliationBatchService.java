@@ -10,6 +10,13 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import ma.cartati.reconciliation.audit.entity.ReconciliationAuditEvent.Actor;
+import ma.cartati.reconciliation.audit.entity.ReconciliationAuditEvent.Resource;
+import ma.cartati.reconciliation.audit.enums.AuditAction;
+import ma.cartati.reconciliation.audit.enums.AuditOutcome;
+import ma.cartati.reconciliation.audit.service.ReconciliationAuditWriter;
+import ma.cartati.reconciliation.audit.entity.ReconciliationAuditEvent.Reason;
+import ma.cartati.reconciliation.compensation.entity.CompensationFile;
 import ma.cartati.reconciliation.compensation.enums.CompensationFileStatus;
 import ma.cartati.reconciliation.compensation.repository.CompensationFileRepository;
 import ma.cartati.reconciliation.reconciliation.dto.BatchResponse;
@@ -41,10 +48,13 @@ public class ReconciliationBatchService {
     private final ObjectProvider<ReconciliationBatchEngine> engines;
     private final Executor executor;
     private final TransactionTemplate tx;
+    private final ReconciliationAuditWriter audit;
 
     public ReconciliationBatchService(CompensationFileRepository files, ReconciliationBatchRepository batches,
             BatchLaunchKeyRepository keys, ObjectProvider<ReconciliationBatchEngine> engines,
-            @Qualifier("reconciliationBatchExecutor") Executor executor, PlatformTransactionManager transactions) {
+            @Qualifier("reconciliationBatchExecutor") Executor executor, PlatformTransactionManager transactions,
+            ReconciliationAuditWriter audit) {
+        this.audit = audit;
         this.files = files;
         this.batches = batches;
         this.keys = keys;
@@ -56,6 +66,29 @@ public class ReconciliationBatchService {
 
     @Transactional(propagation = Propagation.NEVER)
     public BatchResponse launch(UUID admin, String key, String fileId) {
+        try {
+            return launchBatch(admin, key, fileId);
+        } catch (BatchRejected refusal) {
+            tx.executeWithoutResult(status -> {
+                var resourceId = files.findByFileId(fileId).map(CompensationFile::getId).orElse(null);
+                audit.record(Actor.ADMIN, admin, AuditAction.BATCH_LAUNCH_REJECTED,
+                        Resource.COMPENSATION_FILE, resourceId, AuditOutcome.REJECTED, refusalReason(refusal.code()));
+            });
+            throw refusal;
+        }
+    }
+
+    private static Reason refusalReason(Code code) {
+        return switch (code) {
+            case COMPENSATION_FILE_NOT_FOUND, BATCH_NOT_FOUND -> Reason.COMPENSATION_FILE_NOT_FOUND;
+            case COMPENSATION_FILE_NOT_VALIDATED -> Reason.COMPENSATION_FILE_NOT_VALIDATED;
+            case ACTIVE_BATCH_EXISTS -> Reason.ACTIVE_BATCH_EXISTS;
+            case IDEMPOTENCY_CONFLICT -> Reason.IDEMPOTENCY_CONFLICT;
+            case RECONCILIATION_ENGINE_UNAVAILABLE -> Reason.ENGINE_UNAVAILABLE;
+        };
+    }
+
+    private BatchResponse launchBatch(UUID admin, String key, String fileId) {
         String hash = keyHash(key);
         Admission admission;
         try {
@@ -74,7 +107,7 @@ public class ReconciliationBatchService {
                 executor.execute(() -> run(id, engine));
             } catch (RejectedExecutionException failure) {
                 start(id);
-                finish(id, false);
+                finish(id, Reason.ENGINE_UNAVAILABLE);
                 throw new BatchRejected(Code.RECONCILIATION_ENGINE_UNAVAILABLE);
             }
         }
@@ -109,6 +142,8 @@ public class ReconciliationBatchService {
         }
         var batch = batches.saveAndFlush(new ReconciliationBatch(file, Instant.now()));
         keys.insert(admin, hash, batch.getId());
+        audit.record(Actor.ADMIN, admin, AuditAction.BATCH_LAUNCHED, Resource.BATCH,
+                batch.getId(), AuditOutcome.SUCCESS, null);
         return new Admission(view(batch), engine);
     }
 
@@ -134,7 +169,7 @@ public class ReconciliationBatchService {
             } catch (RuntimeException failure) {
                 LOG.warn("Reconciliation engine failed for batch {}", id);
             } finally {
-                finish(id, completed);
+                finish(id, completed ? null : Reason.ENGINE_FAILURE);
             }
         } catch (RuntimeException failure) {
             LOG.error("Unable to persist reconciliation batch state for {}", id);
@@ -150,13 +185,17 @@ public class ReconciliationBatchService {
         });
     }
 
-    private void finish(UUID id, boolean completed) {
+    private void finish(UUID id, Reason failure) {
         tx.executeWithoutResult(status -> {
             var batch = find(id);
-            if (completed) {
+            if (failure == null) {
                 batch.complete(Instant.now());
+                audit.record(Actor.SYSTEM, null, AuditAction.BATCH_COMPLETED, Resource.BATCH,
+                        id, AuditOutcome.SUCCESS, null);
             } else {
                 batch.fail(Instant.now());
+                audit.record(Actor.SYSTEM, null, AuditAction.BATCH_FAILED, Resource.BATCH,
+                        id, AuditOutcome.FAILURE, failure);
             }
         });
     }

@@ -41,6 +41,11 @@ class ReconciliationApplicationTests {
                 .andExpect(jsonPath("$.paths['/api/compensation/files'].post.responses['409']").exists())
                 .andExpect(jsonPath("$.paths['/api/reconciliation/batches'].post.responses['202']").exists())
                 .andExpect(jsonPath("$.paths['/api/reconciliation/batches/{id}'].get.responses['200']").exists())
+                .andExpect(jsonPath("$.paths['/api/reconciliation/audit/events'].get.operationId")
+                        .value("listReconciliationAuditEvents"))
+                .andExpect(jsonPath("$.paths['/api/reconciliation/audit/events/{id}'].get.responses['404']").exists())
+                .andExpect(jsonPath("$.paths['/api/reconciliation/audit/events'].get.security[0].adminBearer").exists())
+                .andExpect(jsonPath("$.components.schemas.ReconciliationAuditPage.properties.hasMore.type").value("boolean"))
                 .andExpect(jsonPath("$.components.securitySchemes.switchBearer.scheme").value("bearer"));
     }
 

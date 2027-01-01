@@ -4,6 +4,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.util.Collections;
 import java.util.regex.Pattern;
+import ma.cartati.reconciliation.audit.controller.ReconciliationAuditController;
 import ma.cartati.reconciliation.compensation.controller.CompensationImportController;
 import ma.cartati.reconciliation.integration.client.BatchAdminUserService;
 import ma.cartati.reconciliation.reconciliation.controller.ReconciliationBatchController;
@@ -20,6 +21,7 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 @Configuration(proxyBeanMethods = false)
 public class CompensationSecurityConfiguration implements WebMvcConfigurer {
     public static final String BATCH_ACTOR = "reconciliation.adminId";
+    public static final String AUDIT_BEARER = "reconciliation.auditBearer";
     private static final Pattern BEARER = Pattern.compile("(?i:Bearer) +([A-Za-z0-9._~+/\\-]+=*)");
     private final ObjectProvider<CompensationSwitchAuthenticator> authenticator;
     private final ObjectProvider<BatchAdminUserService> users;
@@ -38,6 +40,9 @@ public class CompensationSecurityConfiguration implements WebMvcConfigurer {
                 if (handler instanceof HandlerMethod method) {
                     if (CompensationImportController.class.isAssignableFrom(method.getBeanType())) {
                         authorize(bearer(request));
+                    } else if (ReconciliationAuditController.class.isAssignableFrom(method.getBeanType())) {
+                        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+                        request.setAttribute(AUDIT_BEARER, bearer(request));
                     } else if (ReconciliationBatchController.class.isAssignableFrom(method.getBeanType())) {
                         var token = bearer(request);
                         var client = users.getIfUnique();

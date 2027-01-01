@@ -614,3 +614,9 @@ par les lois 103-12 et 09-08. [Directive BAM](https://www.mfc.ma/download?filena
 - Le brouillon HTTP illustre encore l'identifiant client par `CLIENT001` alors que le domaine utilise les UUID du User Service.
 - Le PUT d'identité est activé dans la configuration Docker de développement et désactivé par défaut ailleurs. Seuls ses succès sont mémorisés pour rejeu. Le parcours avec un AGENT et un CLIENT du véritable User Service reste à valider.
 - Les règles de rejeu monétique au-delà de la même clé, l'arbitrage capture/reversal, les fenêtres de consommation des plafonds, les délais interéquipes et l'authentification B–C restent à confirmer. Les barèmes de la révision 1 sont validés pour le périmètre MAD. Aucun plafond de nombre de comptes par client n'est fixé.
+## Journal d'audit Reconciliation — CFL-94
+
+| Identifiant | Acteurs et préconditions | Comportement et refus | État et tests |
+| --- | --- | --- | --- |
+| REC-AUD-01 | Switch authentifié pour l'import, SYSTEM pour la validation, ADMIN authentifié pour l'admission | Audit de succès atomique avec l'opération, une seule fois malgré un rejeu. Un contrôle d'intégrité rejeté ne rend pas le fichier éligible. Les refus d'admission et les issues terminales du batch sont tracés. | Implémentée. Tests PostgreSQL d'import, de validation concurrente, de rollback et d'orchestration. |
+| REC-AUD-02 | ADMIN actif vérifié par User Service | Liste paginée et filtrée et détail en lecture seule sous `/api/reconciliation/audit/events`. Réponses sans cache. Le rôle PostgreSQL applicatif peut lire et insérer. Les événements excluent les données sensibles et les motifs libres. | Implémentée. Tests unitaires ADMIN, MockMvc, Swagger et PostgreSQL de permissions. |

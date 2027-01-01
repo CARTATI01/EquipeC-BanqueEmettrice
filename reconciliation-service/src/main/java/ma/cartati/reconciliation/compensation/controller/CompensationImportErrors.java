@@ -1,6 +1,9 @@
 package ma.cartati.reconciliation.compensation.controller;
 
 import java.time.Instant;
+import jakarta.servlet.http.HttpServletRequest;
+import ma.cartati.reconciliation.audit.controller.ReconciliationAuditController;
+import ma.cartati.reconciliation.audit.service.ReconciliationAuditReadService;
 import ma.cartati.reconciliation.compensation.service.CompensationImportService;
 import ma.cartati.reconciliation.security.CompensationSecurityConfiguration;
 import ma.cartati.reconciliation.reconciliation.controller.ReconciliationBatchController;
@@ -14,7 +17,8 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
-@RestControllerAdvice(assignableTypes = {CompensationImportController.class, ReconciliationBatchController.class})
+@RestControllerAdvice(assignableTypes = {CompensationImportController.class, ReconciliationBatchController.class,
+        ReconciliationAuditController.class})
 public class CompensationImportErrors {
     @ExceptionHandler({MethodArgumentNotValidException.class, HttpMessageNotReadableException.class,
             ma.cartati.reconciliation.compensation.service.InvalidCompensationIntegrity.class,
@@ -51,8 +55,16 @@ public class CompensationImportErrors {
 
     @ExceptionHandler({CompensationSecurityConfiguration.Unavailable.class, DataAccessException.class,
             TransactionException.class, jakarta.persistence.PersistenceException.class})
-    ResponseEntity<Error> unavailable() {
+    ResponseEntity<Error> unavailable(HttpServletRequest request) {
+        if (request.getAttribute(CompensationSecurityConfiguration.AUDIT_BEARER) != null) {
+            return error(HttpStatus.SERVICE_UNAVAILABLE, "AUDIT_UNAVAILABLE", "Journal indisponible");
+        }
         return error(HttpStatus.SERVICE_UNAVAILABLE, "COMPENSATION_UNAVAILABLE", "Import indisponible");
+    }
+
+    @ExceptionHandler(ReconciliationAuditReadService.NotFound.class)
+    ResponseEntity<Error> auditNotFound() {
+        return error(HttpStatus.NOT_FOUND, "AUDIT_EVENT_NOT_FOUND", "Événement introuvable");
     }
 
     private static ResponseEntity<Error> error(HttpStatus status, String code, String message) {

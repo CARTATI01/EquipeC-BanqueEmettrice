@@ -1,0 +1,6 @@
+package ma.cartati.reconciliation.audit.enums;
+
+public enum AuditAction {
+    FILE_IMPORTED, FILE_VALIDATED, FILE_VALIDATION_REJECTED,
+    BATCH_LAUNCHED, BATCH_LAUNCH_REJECTED, BATCH_COMPLETED, BATCH_FAILED
+}

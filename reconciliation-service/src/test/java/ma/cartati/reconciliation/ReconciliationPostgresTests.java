@@ -49,6 +49,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.testcontainers.containers.PostgreSQLContainer;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @SpringBootTest
@@ -70,6 +71,7 @@ class ReconciliationPostgresTests {
     @Autowired PlatformTransactionManager transactions;
     @Autowired MockMvc mvc;
     @Autowired CompensationIntegrityService integrity;
+    @Autowired ma.cartati.reconciliation.audit.service.ReconciliationAuditReadService auditReader;
     @MockitoBean CompensationIntegrityDecoder integrityDecoder;
     @MockitoBean CompensationSwitchAuthenticator switchAuthenticator;
     @MockitoSpyBean CompensationImportKeyRepository importKeys;
@@ -100,6 +102,98 @@ class ReconciliationPostgresTests {
     }
 
     @Test
+    void auditHttpFiltersAndPaginatesWithStableOrderAndOnlyAllowedFields() throws Exception {
+        var actor = UUID.randomUUID();
+        var resource = UUID.randomUUID();
+        var first = UUID.fromString("00000000-0000-4000-8000-000000000001");
+        var second = UUID.fromString("00000000-0000-4000-8000-000000000002");
+        for (var id : List.of(first, second)) {
+            jdbc.update("""
+                    INSERT INTO reconciliation_audit_events
+                        (id, actor, actor_id, action, resource_type, resource_id, occurred_at, outcome, reason_code)
+                    VALUES (?, 'ADMIN', ?, 'BATCH_LAUNCH_REJECTED', 'COMPENSATION_FILE', ?,
+                        TIMESTAMP WITH TIME ZONE '2026-12-30 12:00:00+00', 'REJECTED', 'ACTIVE_BATCH_EXISTS')
+                    """, id, actor, resource);
+        }
+        when(batchAdmins.requireAdmin("fictional-audit-admin")).thenReturn(actor);
+        String route = "/api/reconciliation/audit/events";
+        String authorization = "Bearer fictional-audit-admin";
+        mvc.perform(get(route).header("Authorization", authorization)
+                        .param("from", "2026-12-30T12:00:00Z").param("to", "2026-12-31T00:00:00Z")
+                        .param("actorId", actor.toString()).param("actorType", "ADMIN")
+                        .param("action", "BATCH_LAUNCH_REJECTED").param("resourceType", "COMPENSATION_FILE")
+                        .param("resourceId", resource.toString()).param("outcome", "REJECTED").param("limit", "1"))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.offset").value(0)).andExpect(jsonPath("$.limit").value(1))
+                .andExpect(jsonPath("$.hasMore").value(true)).andExpect(jsonPath("$.items[0].id").value(second.toString()));
+        mvc.perform(get(route).header("Authorization", authorization)
+                        .param("resourceId", resource.toString()).param("offset", "1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.offset").value(1))
+                .andExpect(jsonPath("$.limit").value(25)).andExpect(jsonPath("$.hasMore").value(false))
+                .andExpect(jsonPath("$.items[0].id").value(first.toString()));
+        mvc.perform(get(route).header("Authorization", authorization)
+                        .param("resourceId", resource.toString()).param("to", "2026-12-30T12:00:00Z"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items").isEmpty());
+        var detail = mvc.perform(get(route + "/" + second).header("Authorization", authorization))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.reasonCode").value("ACTIVE_BATCH_EXISTS"))
+                .andExpect(jsonPath("$.occurredAt").value("2026-12-30T12:00:00Z")).andReturn();
+        var json = new com.fasterxml.jackson.databind.ObjectMapper().readTree(detail.getResponse().getContentAsByteArray());
+        assertThat(json.properties()).extracting(Map.Entry::getKey).containsExactlyInAnyOrder(
+                "id", "actorType", "actorId", "action", "resourceType", "resourceId", "occurredAt", "outcome", "reasonCode");
+        assertThat(json.toString()).doesNotContain(authorization, "fictional-audit-admin");
+        mvc.perform(get(route + "/" + UUID.randomUUID()).header("Authorization", authorization))
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("AUDIT_EVENT_NOT_FOUND"));
+        mvc.perform(get(route + "/invalid").header("Authorization", authorization))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get(route).header("Authorization", authorization).param("limit", "101"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void auditHttpRefusesUnauthenticatedClientsAndAgentsAndFailsClosed() throws Exception {
+        String route = "/api/reconciliation/audit/events";
+        mvc.perform(get(route)).andExpect(status().isUnauthorized())
+                .andExpect(header().string("Cache-Control", "no-store"));
+        for (var role : List.of("client", "agent")) {
+            when(batchAdmins.requireAdmin("fictional-" + role))
+                    .thenThrow(new ma.cartati.reconciliation.security.CompensationSecurityConfiguration.Forbidden());
+            mvc.perform(get(route + "/" + UUID.randomUUID()).header("Authorization", "Bearer fictional-" + role))
+                    .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("ACCESS_DENIED"));
+        }
+        when(batchAdmins.requireAdmin("fictional-unavailable"))
+                .thenThrow(new ma.cartati.reconciliation.security.CompensationSecurityConfiguration.Unavailable());
+        mvc.perform(get(route).header("Authorization", "Bearer fictional-unavailable"))
+                .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("AUDIT_UNAVAILABLE"));
+    }
+
+    @Test
+    void auditUsesAppendOnlyPermissionsAndAdminFilters() throws Exception {
+        authorizeSwitch();
+        String fileId = "audit-body-fixture";
+        String key = "audit-fixture-key-01";
+        String body = payload(fileId, "[]");
+        mvc.perform(importRequest(body, key)).andExpect(status().isCreated());
+        mvc.perform(importRequest(body, key)).andExpect(status().isCreated());
+        UUID resource = files.findByFileId(fileId).orElseThrow().getId();
+        when(batchAdmins.requireAdmin("fictional-admin")).thenReturn(UUID.randomUUID());
+        var filter = new ma.cartati.reconciliation.audit.repository.ReconciliationAuditRepository.Filter(
+                Instant.EPOCH, Instant.now().plusSeconds(60), null, null, null, null, resource, null);
+        var page = auditReader.list("fictional-admin", filter, 0, 1);
+        assertThat(page.hasMore()).isFalse();
+        assertThat(page.items()).singleElement().satisfies(event -> {
+            assertThat(event.action().name()).isEqualTo("FILE_IMPORTED");
+            assertThat(event.actor().name()).isEqualTo("SWITCH");
+            assertThat(event.toString()).doesNotContain(fileId, key, body);
+        });
+        for (String operation : List.of("UPDATE reconciliation_audit_events SET reason_code = NULL",
+                "DELETE FROM reconciliation_audit_events", "TRUNCATE reconciliation_audit_events")) {
+            assertThatThrownBy(() -> jdbc.execute(operation)).isInstanceOf(DataAccessException.class)
+                    .hasRootCauseInstanceOf(java.sql.SQLException.class);
+        }
+    }
+
+    @Test
     void validatesPersistedRowsAndPreservesTheHistoricalImportReceipt() throws Exception {
         authorizeSwitch();
         String id = "integrity-duplicate";
@@ -114,6 +208,10 @@ class ReconciliationPostgresTests {
         assertThat(entries.findByFile_FileIdOrderByPositionAsc(id, PageRequest.of(0, 10))).hasSize(2);
         mvc.perform(importRequest(payload, key)).andExpect(status().isCreated())
                 .andExpect(jsonPath("$.status").value("RECEIVED"));
+        var resource = files.findByFileId(id).orElseThrow().getId();
+        assertThat(jdbc.queryForList("""
+                SELECT action FROM reconciliation_audit_events WHERE resource_id = ? ORDER BY action
+                """, String.class, resource)).containsExactly("FILE_IMPORTED", "FILE_VALIDATED");
 
         String empty = "integrity-empty";
         mvc.perform(importRequest(payload(empty, "[]"), "integrity-empty-01")).andExpect(status().isCreated());
@@ -154,6 +252,11 @@ class ReconciliationPostgresTests {
             tx.setRollbackOnly();
         });
         assertThat(files.findByFileId(id).orElseThrow().getStatus()).isEqualTo(CompensationFileStatus.RECEIVED);
+        var resource = files.findByFileId(id).orElseThrow().getId();
+        assertThat(jdbc.queryForList("""
+                SELECT action FROM reconciliation_audit_events WHERE resource_id = ?
+                """, String.class, resource)).contains("BATCH_LAUNCH_REJECTED", "FILE_VALIDATION_REJECTED")
+                .doesNotContain("FILE_VALIDATED");
         try (var workers = Executors.newFixedThreadPool(2)) {
             var start = new CyclicBarrier(2);
             java.util.concurrent.Callable<CompensationFileStatus> validate = () -> {
@@ -167,6 +270,9 @@ class ReconciliationPostgresTests {
         }
         assertThat(jdbc.queryForObject("SELECT version FROM compensation_files WHERE file_id = ?", Long.class, id))
                 .isEqualTo(1L);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM reconciliation_audit_events WHERE resource_id = ? AND action = 'FILE_VALIDATED'
+                """, Long.class, resource)).isEqualTo(1L);
     }
 
     private static CompensationImportRequest integrityRequest(String id, long... amounts) {
@@ -274,6 +380,9 @@ class ReconciliationPostgresTests {
                         "/api/reconciliation/batches/" + batchId).header("Authorization", "Bearer fictional-admin"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("COMPLETED"));
         verify(batchEngine, times(1)).execute(any());
+        assertThat(jdbc.queryForList("""
+                SELECT action FROM reconciliation_audit_events WHERE resource_id = ? ORDER BY action
+                """, String.class, batchId)).containsExactly("BATCH_COMPLETED", "BATCH_LAUNCHED");
     }
 
     @Test
@@ -287,6 +396,10 @@ class ReconciliationPostgresTests {
         var id = new com.fasterxml.jackson.databind.ObjectMapper().readTree(result.getResponse().getContentAsByteArray())
                 .get("batchId").asText();
         awaitBatch(UUID.fromString(id), ReconciliationBatchStatus.FAILED);
+        assertThat(jdbc.queryForObject("""
+                SELECT reason_code FROM reconciliation_audit_events
+                WHERE resource_id = ? AND action = 'BATCH_FAILED' AND outcome = 'FAILURE'
+                """, String.class, UUID.fromString(id))).isEqualTo("ENGINE_FAILURE");
     }
 
     private void awaitBatch(UUID id, ReconciliationBatchStatus expected) throws InterruptedException {
@@ -410,12 +523,15 @@ class ReconciliationPostgresTests {
     @Test
     void rollsBackFileAndLinesWhenReceiptBindingCannotBeWritten() throws Exception {
         authorizeSwitch();
+        String auditCount = "SELECT count(*) FROM reconciliation_audit_events WHERE action = 'FILE_IMPORTED'";
+        Long before = jdbc.queryForObject(auditCount, Long.class);
         doThrow(new org.springframework.dao.DataAccessResourceFailureException("fixture"))
                 .when(importKeys).insert(anyString(), any(UUID.class), anyString());
         mvc.perform(importRequest(payload("http-rollback", "[" + jsonEntry(5) + "]"), "http-rollback-key-01"))
                 .andExpect(status().isServiceUnavailable());
         assertThat(files.findByFileId("http-rollback")).isEmpty();
         assertThat(entries.findByFile_FileIdOrderByPositionAsc("http-rollback", PageRequest.of(0, 10))).isEmpty();
+        assertThat(jdbc.queryForObject(auditCount, Long.class)).isEqualTo(before);
     }
 
     private void authorizeSwitch() {
