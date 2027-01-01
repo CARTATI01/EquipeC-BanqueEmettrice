@@ -55,9 +55,36 @@ et ne programme aucune relance applicative.
 Seul un HTTP 200 avec tableau JSON vide représente zéro écriture.
 Un 401 ou 403 indique un accès refusé, un 400, 404 ou 409 une demande
 rejetée. Un délai dépassé ou un 503 indique une indisponibilité.
-Une ligne invalide empêche la restitution de toute la liste. Le futur
-moteur devra arrêter le batch sans produire de faux écarts ni publier
+Une ligne invalide empêche la restitution de toute la liste. Le moteur
+propage l’échec sans produire de faux écarts ni publier
 de résultats partiels. Ne pas journaliser les en-têtes ni les corps HTTP.
+
+## CFL-104 — Exécution manuelle
+
+Le composant `LedgerReconciliationBatchEngine` implémente le point
+d’extension existant. Sans `reconciliation.engine.enabled=true`, il est
+absent et un nouveau lancement sans moteur renvoie 503. Garder le réglage
+désactivé hors tests tant que l’identité technique, la fenêtre métier et
+les délais de CFL-100 restent à valider. L’activation seule ne donne
+aucun droit de lecture sur le journal. Un client non configuré provoque
+un échec du batch.
+
+1. L’ADMIN lance un fichier validé via `POST /api/reconciliation/batches`
+   avec une clé d’idempotence. HTTP 202 confirme l’admission.
+2. Après passage à RUNNING, le moteur lit le journal pour la date du
+   fichier hors transaction SQL. Il transmet le batchId comme identifiant
+   de corrélation de cet appel interne.
+3. Le moteur verrouille le batch dans une transaction locale, vérifie
+   son état, les deux références du fichier, sa validation et sa journée.
+   La classification enregistre ensemble les résultats, écarts et rapports.
+4. Après commit, l’orchestrateur clôture et audite le batch. Un écart métier
+   reste compatible avec COMPLETED. Un échec de lecture ou de calcul donne
+   FAILED. Le rejeu de la même demande retrouve le batch sans relire le journal.
+
+Consulter `GET /api/reconciliation/batches/{id}` pour connaître l’état final.
+La planification et la reprise après interruption entre les deux commits
+restent hors périmètre. Les tests PostgreSQL remplacent le client Issuer
+Core par un double de test et exercent le moteur réel.
 
 ## Vérification
 

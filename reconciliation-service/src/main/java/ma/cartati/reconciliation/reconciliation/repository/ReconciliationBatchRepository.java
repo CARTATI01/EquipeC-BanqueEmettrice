@@ -14,5 +14,7 @@ public interface ReconciliationBatchRepository extends Repository<Reconciliation
     ReconciliationBatch saveAndFlush(ReconciliationBatch batch);
     boolean existsByFile_IdAndStatusIn(UUID fileId, Collection<ReconciliationBatchStatus> statuses);
     Optional<ReconciliationBatch> findById(UUID id);
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    Optional<ReconciliationBatch> findLockedById(UUID id);
     Slice<ReconciliationBatch> findByFile_FileIdOrderByCreatedAtDescIdDesc(String fileId, Pageable page);
 }

@@ -96,9 +96,8 @@ avant publication. Aucun
 `STATUS_MISMATCH` n’est déduit de l’absence de statut chez B.
 
 `ReconciliationClassification.classify` requiert un batch `RUNNING` et une
-transaction existante. Elle persiste les résultats et leurs motifs dans
-cette transaction. Le raccordement au moteur de batch, la récupération
-effective du journal et la génération des rapports restent séparés.
+transaction existante. Elle persiste les résultats, leurs motifs et les
+rapports dans cette transaction, après lecture du journal par le moteur.
 
 ### Catégories du contrat et conditions de détection proposées
 
@@ -183,7 +182,7 @@ contrat prévoit un objet unique. Le service renvoie 200 pour un rapport
 représentable, 404 sans rapport (y compris deux sources vides), 409 en
 présence de plusieurs devises ou si un montant dépasse int64. Il ne
 choisit aucune devise par défaut. Cette lecture ne déclenche aucun calcul.
-Le lancement via l’orchestrateur reste à raccorder dans CFL-104.
+Le [raccordement CFL-104](reconciliation-issuer-integration.md) reste désactivé par défaut.
 
 ## 5. Idempotence et reprise
 
@@ -196,7 +195,7 @@ Le lancement via l’orchestrateur reste à raccorder dans CFL-104.
   Changer de fichier sous la même clé ou demander un second batch actif
   pour le fichier donne HTTP 409. Une relance explicite après terminaison
   conserve l’historique et crée une nouvelle exécution avec une nouvelle clé.
-- **Moteur proposé.** Exécuter hors transaction d’orchestration. Publier
+- **Moteur CFL-104.** Exécuter hors transaction d’orchestration. Publier
   atomiquement constats, correspondances et totaux une seule fois par
   `batchId`. Retourner après commit. En cas d’échec, annuler les écritures
   du moteur et propager l’exception. L’orchestrateur gère `PENDING`,

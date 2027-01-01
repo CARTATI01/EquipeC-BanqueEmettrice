@@ -62,7 +62,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest
+@SpringBootTest(properties = "reconciliation.engine.enabled=true")
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
 @EnabledIfSystemProperty(named = "reconciliation.postgres.tests", matches = "true")
@@ -91,7 +91,7 @@ class ReconciliationPostgresTests {
     @MockitoBean CompensationSwitchAuthenticator switchAuthenticator;
     @MockitoSpyBean CompensationImportKeyRepository importKeys;
     @MockitoBean ma.cartati.reconciliation.integration.client.BatchAdminUserService batchAdmins;
-    @MockitoBean ma.cartati.reconciliation.reconciliation.service.ReconciliationBatchEngine batchEngine;
+    @MockitoBean ma.cartati.reconciliation.integration.client.IssuerLedgerClient issuerLedger;
 
     @DynamicPropertySource
     static void postgres(DynamicPropertyRegistry properties) throws Exception {
@@ -390,8 +390,8 @@ class ReconciliationPostgresTests {
             if (!release.await(30, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("Fixture timed out");
             }
-            return null;
-        }).when(batchEngine).execute(any());
+            return List.of();
+        }).when(issuerLedger).read(eq(DAY), anyString(), isNull());
         var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
         UUID batchId;
         try {
@@ -419,23 +419,59 @@ class ReconciliationPostgresTests {
         mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(
                         "/api/reconciliation/batches/" + batchId).header("Authorization", "Bearer fictional-admin"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("COMPLETED"));
-        verify(batchEngine, times(1)).execute(any());
+        verify(issuerLedger, times(1)).read(DAY, batchId.toString(), null);
         assertThat(jdbc.queryForList("""
                 SELECT action FROM reconciliation_audit_events WHERE resource_id = ? ORDER BY action
                 """, String.class, batchId)).containsExactly("BATCH_COMPLETED", "BATCH_LAUNCHED");
     }
 
     @Test
+    void manualBatchPublishesAllObservationsBeforeCompletionAndReplaysWithoutReadingAgain() throws Exception {
+        when(batchAdmins.requireAdmin("fictional-admin")).thenReturn(UUID.randomUUID());
+        String fileId = "batch-real-classification";
+        files.save(new CompensationFile(fileId, DAY, List.of(entry(BigDecimal.TEN),
+                new CompensationEntry.Input("R1", "TX-A", BigDecimal.ONE, "MAD", CompensationEntryType.REFUND)), NOW));
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> files.findByFileId(fileId).orElseThrow().validate());
+        when(issuerLedger.read(eq(DAY), anyString(), isNull())).thenAnswer(call -> {
+            if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+                throw new IllegalStateException("Remote call inside transaction");
+            }
+            return List.of(new LedgerSnapshot("S1", "OP-B", "TX-A", CompensationEntryType.CAPTURE,
+                    LedgerSnapshot.Direction.DEBIT, LedgerSnapshot.TransactionStatus.CAPTUREE, BigDecimal.TEN, "MAD", NOW));
+        });
+        String key = "batch-real-execution-key";
+        var response = mvc.perform(batchRequest(fileId, key)).andExpect(status().isAccepted()).andReturn();
+        UUID id = UUID.fromString(new com.fasterxml.jackson.databind.ObjectMapper()
+                .readTree(response.getResponse().getContentAsByteArray()).get("batchId").asText());
+        awaitBatch(id, ReconciliationBatchStatus.COMPLETED);
+        mvc.perform(batchRequest(fileId, key)).andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.batchId").value(id.toString()))
+                .andExpect(jsonPath("$.status").value("COMPLETED"));
+        verify(issuerLedger, times(1)).read(DAY, id.toString(), null);
+        var page = PageRequest.of(0, 10);
+        assertThat(results.findByBatch_IdOrderByIdAsc(id, page).getContent()).hasSize(2);
+        assertThat(discrepancies.findByResult_Batch_IdOrderByIdAsc(id, page).getContent())
+                .extracting(Discrepancy::getType).containsExactly(DiscrepancyType.MISSING_IN_ISSUER);
+        var report = reports.findByBatch_IdAndCurrency(id, "MAD").orElseThrow();
+        assertThat(report.getMatchedCount()).isOne();
+        assertThat(report.getDiscrepancyCount()).isOne();
+        assertThat(report.getTotalDifference()).isEqualByComparingTo("1.00");
+    }
+
+    @Test
     void engineFailureLeavesAnExplicitFailedExecution() throws Exception {
         when(batchAdmins.requireAdmin("fictional-admin")).thenReturn(UUID.randomUUID());
         String fileId = "batch-failure";
-        files.save(new CompensationFile(fileId, DAY, List.of(), NOW));
+        files.save(new CompensationFile(fileId, DAY, List.of(entry(BigDecimal.ONE)), NOW));
         new TransactionTemplate(transactions).executeWithoutResult(tx -> files.findByFileId(fileId).orElseThrow().validate());
-        doThrow(new IllegalStateException("fictional engine failure")).when(batchEngine).execute(any());
+        doThrow(new IllegalStateException("fictional ledger failure")).when(issuerLedger).read(eq(DAY), anyString(), isNull());
         var result = mvc.perform(batchRequest(fileId, "batch-failure-key")).andExpect(status().isAccepted()).andReturn();
         var id = new com.fasterxml.jackson.databind.ObjectMapper().readTree(result.getResponse().getContentAsByteArray())
                 .get("batchId").asText();
         awaitBatch(UUID.fromString(id), ReconciliationBatchStatus.FAILED);
+        assertThat(results.findByBatch_IdOrderByIdAsc(UUID.fromString(id), PageRequest.of(0, 1))).isEmpty();
+        assertThat(discrepancies.findByResult_Batch_IdOrderByIdAsc(UUID.fromString(id), PageRequest.of(0, 1))).isEmpty();
+        assertThat(reports.findByBatch_IdAndCurrency(UUID.fromString(id), "MAD")).isEmpty();
         assertThat(jdbc.queryForObject("""
                 SELECT reason_code FROM reconciliation_audit_events
                 WHERE resource_id = ? AND action = 'BATCH_FAILED' AND outcome = 'FAILURE'
