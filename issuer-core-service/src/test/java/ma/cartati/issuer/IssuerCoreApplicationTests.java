@@ -48,13 +48,49 @@ import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 
-@SpringBootTest
+@SpringBootTest(properties = "RECONCILIATION_LEDGER_JWT_SECRET=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
 class IssuerCoreApplicationTests extends IsolatedH2IntegrationTest {
 
     @Autowired
     private MockMvc mvc;
+
+    @Test
+    void internalLedgerAcceptsOnlyTheReconciliationIdentity() throws Exception {
+        var expiry = Instant.now().plusSeconds(120);
+        var valid = ledgerToken("issuer-core-service", "ROLE_RECONCILIATION", expiry, (byte) 0);
+        mvc.perform(get("/api/internal/ledger").param("businessDate", "2080-02-01")
+                        .header("X-Correlation-ID", "test-correlation").header("Authorization", "Bearer " + valid))
+                .andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty());
+        for (String token : List.of("user-session-token",
+                ledgerToken("issuer-core-service", "ROLE_RECONCILIATION", expiry, (byte) 1),
+                ledgerToken("issuer-core-service", "ROLE_RECONCILIATION", Instant.EPOCH, (byte) 0))) {
+            mvc.perform(get("/api/internal/ledger").param("businessDate", "2080-02-01")
+                            .header("X-Correlation-ID", "test-correlation").header("Authorization", "Bearer " + token))
+                    .andExpect(status().isUnauthorized());
+        }
+        for (String token : List.of(ledgerToken("reconciliation-service", "ROLE_RECONCILIATION", expiry, (byte) 0),
+                ledgerToken("issuer-core-service", "ROLE_SWITCH", expiry, (byte) 0))) {
+            mvc.perform(get("/api/internal/ledger").param("businessDate", "2080-02-01")
+                            .header("X-Correlation-ID", "test-correlation").header("Authorization", "Bearer " + token))
+                    .andExpect(status().isForbidden());
+        }
+        mvc.perform(get("/api/internal/ledger").param("businessDate", "2080-02-31")
+                        .header("X-Correlation-ID", "test-correlation").header("Authorization", "Bearer " + valid))
+                .andExpect(status().isBadRequest());
+    }
+
+    private static String ledgerToken(String audience, String role, Instant expiration, byte firstByte) throws Exception {
+        var claims = new com.nimbusds.jwt.JWTClaimsSet.Builder()
+                .issuer("cartati-reconciliation").subject("reconciliation-service").audience(audience)
+                .claim("role", role).claim("token_type", "SERVICE").expirationTime(java.util.Date.from(expiration)).build();
+        var key = new byte[32];
+        key[0] = firstByte;
+        var jwt = new com.nimbusds.jwt.SignedJWT(new com.nimbusds.jose.JWSHeader(com.nimbusds.jose.JWSAlgorithm.HS256), claims);
+        jwt.sign(new com.nimbusds.jose.crypto.MACSigner(key));
+        return jwt.serialize();
+    }
 
     @Test
     void accountHistoryEnforcesOwnershipAndAuditsAgentAndAuthenticatedDenials() throws Exception {

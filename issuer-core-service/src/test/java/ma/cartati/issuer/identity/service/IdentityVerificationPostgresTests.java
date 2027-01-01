@@ -2641,6 +2641,34 @@ class IdentityVerificationPostgresTests {
     private LedgerEntryRepository ledgerEntries;
 
     @Test
+    void projectsOnlyDefinitiveMoneticEntriesForTheUtcWindowWithoutMutations() {
+        UUID account = createStatusAccount(false);
+        Instant from = Instant.parse("2080-02-01T00:00:00Z");
+        Instant to = from.plusSeconds(86400);
+        var transaction = new TransactionTemplate(transactionManager);
+        transaction.executeWithoutResult(status -> {
+            var source = fundingSources.findByIdForUpdate(account).orElseThrow();
+            var capture = ledger.record(source, "read-capture", "Tx-Exact", new BigDecimal("5.01"),
+                    LedgerEntryType.CAPTURE, null, from);
+            ledger.record(source, "read-refund", "Tx-Exact", new BigDecimal("1.23"),
+                    LedgerEntryType.REFUND, capture.getId(), from.plusSeconds(1));
+            ledger.record(source, "read-deposit", null, BigDecimal.ONE, LedgerEntryType.DEPOSIT, null, from);
+            ledger.record(source, "read-recharge", null, BigDecimal.ONE, LedgerEntryType.RECHARGE, null, from);
+            ledger.record(source, "read-late-refund", "Tx-Exact", new BigDecimal("3.78"),
+                    LedgerEntryType.REFUND, capture.getId(), to);
+        });
+        var before = fundingSources.findById(account).orElseThrow().getBookedBalance();
+        var service = new ma.cartati.issuer.ledger.service.InternalLedgerReadService(ledgerEntries);
+        transaction.setReadOnly(true);
+        var rows = transaction.execute(status -> service.read(from, to));
+        assertThat(rows).extracting(row -> row.operationId()).containsExactly("read-capture", "read-refund");
+        assertThat(rows).extracting(row -> row.transactionId()).containsOnly("Tx-Exact");
+        assertThat(rows).extracting(row -> row.amount()).containsExactly(501L, 123L);
+        assertThat(rows).allSatisfy(row -> assertThat(row.transactionStatus().name()).isEqualTo("REMBOURSEE"));
+        assertThat(fundingSources.findById(account).orElseThrow().getBookedBalance()).isEqualByComparingTo(before);
+    }
+
+    @Test
     void accountHistoryPagesCommittedLedgerEntriesAndAuditsEachAgentRead() throws Exception {
         UUID account = createStatusAccount(false);
         UUID empty = createStatusAccount(true);

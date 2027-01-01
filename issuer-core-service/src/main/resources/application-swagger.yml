@@ -10,6 +10,7 @@ springdoc:
   auto-tag-classes: false
   paths-to-match:
     - /api/audit/events
+    - /api/internal/ledger
     - /api/audit/events/{id}
     - /api/accounts
     - /api/accounts/me

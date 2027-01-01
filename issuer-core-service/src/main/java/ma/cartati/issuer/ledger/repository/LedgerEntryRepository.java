@@ -2,6 +2,9 @@ package ma.cartati.issuer.ledger.repository;
 
 import jakarta.persistence.EntityManager;
 import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+import jakarta.persistence.Tuple;
 import java.util.Optional;
 import java.util.UUID;
 import ma.cartati.issuer.ledger.entity.LedgerEntry;
@@ -28,6 +31,24 @@ public class LedgerEntryRepository {
     public Optional<LedgerEntry> findById(UUID id) {
         return Optional.ofNullable(entities.find(LedgerEntry.class, id));
     }
+
+    public List<ReconciliationRow> reconciliationEntries(Instant from, Instant to) {
+        return entities.createQuery("""
+                SELECT e AS entry, CASE WHEN COALESCE(
+                    (SELECT SUM(r.amount) FROM LedgerEntry r WHERE r.originalEntryId = c.id AND r.type = :refund), 0)
+                    = c.amount THEN true ELSE false END AS fullyRefunded
+                FROM LedgerEntry e JOIN LedgerEntry c ON c.id = COALESCE(e.originalEntryId, e.id)
+                WHERE e.type IN (:capture, :refund) AND e.createdAt >= :from AND e.createdAt < :to
+                ORDER BY e.createdAt, e.id
+                """, Tuple.class)
+                .setParameter("from", from).setParameter("to", to)
+                .setParameter("capture", LedgerEntryType.CAPTURE).setParameter("refund", LedgerEntryType.REFUND)
+                .getResultList().stream()
+                .map(row -> new ReconciliationRow(row.get("entry", LedgerEntry.class),
+                        row.get("fullyRefunded", Boolean.class))).toList();
+    }
+
+    public record ReconciliationRow(LedgerEntry entry, boolean fullyRefunded) {}
 
     public Page<LedgerEntry> findHistory(UUID sourceId, Pageable page) {
         long total = entities.createQuery("""

@@ -15,5 +15,7 @@ spring:
     password: ${SPRING_FLYWAY_PASSWORD}
 
 reconciliation:
+  issuer-ledger:
+    base-url: ${ISSUER_LEDGER_BASE_URL:http://issuer-core-service:8082}
   user-service:
     base-url: ${USER_SERVICE_BASE_URL:http://user-service:8081}

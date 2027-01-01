@@ -33,6 +33,8 @@ class IssuerOpenApiConfiguration {
     OpenAPI issuerOpenApi() {
         var components = new Components().addSecuritySchemes("bearerAuth",
                 new SecurityScheme().type(SecurityScheme.Type.HTTP).scheme("bearer").bearerFormat("JWT"));
+        components.addSecuritySchemes("reconciliationServiceAuth",
+                new SecurityScheme().type(SecurityScheme.Type.HTTP).scheme("bearer").bearerFormat("JWT"));
         return new OpenAPI().components(components)
                 .info(new Info().title("CARTATI — Banque émettrice").version("0.2.0-draft"))
                 .addServersItem(new Server().url("/"))

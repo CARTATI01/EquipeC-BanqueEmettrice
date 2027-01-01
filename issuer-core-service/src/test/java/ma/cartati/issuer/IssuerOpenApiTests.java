@@ -53,10 +53,16 @@ class IssuerOpenApiTests extends IsolatedH2IntegrationTest {
         assertThat(paths.fieldNames()).toIterable().containsExactlyInAnyOrder("/api/accounts",
                 "/api/accounts/me", "/api/accounts/{id}", "/api/accounts/{id}/balance", "/api/clients/{id}/identity",
                 "/api/accounts/{id}/block", "/api/accounts/{id}/unblock", "/api/accounts/{id}/deposits",
-                "/api/accounts/{id}/operations", "/api/audit/events", "/api/audit/events/{id}",
+                "/api/accounts/{id}/operations", "/api/audit/events", "/api/audit/events/{id}", "/api/internal/ledger",
                 "/api/cards", "/api/cards/me", "/api/cards/{id}", "/api/cards/{id}/prepaid-balance",
                 "/api/cards/{id}/block", "/api/cards/{id}/closure", "/api/cards/{id}/recharges");
         assertThat(paths.path("/api/accounts").fieldNames()).toIterable().containsExactlyInAnyOrder("get", "post");
+        var ledger = paths.path("/api/internal/ledger").path("get");
+        assertThat(ledger.path("operationId").asText()).isEqualTo("get_api_internal_ledger");
+        assertThat(ledger.at("/security/0").has("reconciliationServiceAuth")).isTrue();
+        assertThat(api.at("/components/securitySchemes/reconciliationServiceAuth/scheme").asText()).isEqualTo("bearer");
+        assertThat(api.at("/components/schemas/ReconciliationLedgerEntry/properties/amount/format").asText())
+                .isEqualTo("int64");
         for (String path : List.of("/api/accounts/me", "/api/accounts/{id}", "/api/accounts/{id}/balance")) {
             assertThat(paths.path(path).fieldNames()).toIterable().containsExactly("get");
         }

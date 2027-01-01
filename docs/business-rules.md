@@ -627,3 +627,13 @@ par les lois 103-12 et 09-08. [Directive BAM](https://www.mfc.ma/download?filena
 | --- | --- | --- | --- |
 | REC-AUD-01 | Switch authentifié pour l'import, SYSTEM pour la validation, ADMIN authentifié pour l'admission | Audit de succès atomique avec l'opération, une seule fois malgré un rejeu. Un contrôle d'intégrité rejeté ne rend pas le fichier éligible. Les refus d'admission et les issues terminales du batch sont tracés. | Implémentée. Tests PostgreSQL d'import, de validation concurrente, de rollback et d'orchestration. |
 | REC-AUD-02 | ADMIN actif vérifié par User Service | Liste paginée et filtrée et détail en lecture seule sous `/api/reconciliation/audit/events`. Réponses sans cache. Le rôle PostgreSQL applicatif peut lire et insérer. Les événements excluent les données sensibles et les motifs libres. | Implémentée. Tests unitaires ADMIN, MockMvc, Swagger et PostgreSQL de permissions. |
+## Lecture interservices du ledger — CFL-96
+
+**C-REC-06.** Reconciliation Service, authentifié par une identité
+technique dédiée, lit exclusivement les écritures définitives CAPTURE et
+REFUND. La date d'écriture détermine la fenêtre UTC interne, et le tri
+date puis UUID est stable pour les mêmes écritures. Les montants sont
+convertis exactement en centimes. Une panne ou une réponse invalide
+interrompt la lecture. Le moteur ne doit lancer aucune comparaison à
+partir de cet échec. La convention de clôture, les mouvements tardifs et
+le point de lecture stable entre plusieurs appels restent à confirmer.

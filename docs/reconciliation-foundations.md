@@ -416,6 +416,7 @@ doubles aux frontières externes. Cette référence ne valide pas un
 | `ReconciliationBatchRepository.findById` et `findByFile_FileIdOrderByCreatedAtDescIdDesc` | Lire l'exécution et son historique pour les écarts et les rapports. |
 | `BusinessDayProperties.closesAt` et `graceEndsAt` | Obtenir les bornes UTC de la journée métier pour les traitements futurs. |
 | `CompensationIntegrityDecoder` et `CompensationIntegrityService.validate` | Raccorder le format de preuve signé après accord B–C. Réutiliser la transition atomique existante. |
+| `IssuerLedgerReader.read(LocalDate, String, String)` | Récupérer les écritures définitives de la journée, avec la corrélation et le `traceparent` facultatif. Une exception `Unavailable` doit faire échouer l'exécution. Seule une réponse HTTP 200 JSON `[]` autorise un rapprochement avec un ledger vide. |
 | `ReconciliationAuditWriter.record` | Journaliser une future opération validée dans sa transaction, avec actions et motifs contrôlés. Les événements de fin de batch sont déjà gérés par l'orchestrateur. |
 
 Le moteur, les appels Issuer Core, les anomalies, leurs résolutions et
@@ -427,3 +428,67 @@ déclarations et les métadonnées des opérations tardives. Un essai B–C
 devra vérifier les preuves sur les octets réellement transmis, le reçu
 historique sur rejeu, le conflit `409` et la remise d'un fichier
 VALIDATED au moteur.
+
+## CFL-96 — Lecture du ledger d'Issuer Core
+
+```mermaid
+sequenceDiagram
+    participant Engine as Moteur de rapprochement
+    participant Reader as IssuerLedgerReader
+    participant Issuer as Issuer Core
+    participant DB as PostgreSQL issuer_core
+    Engine->>Reader: businessDate, correlationId, traceparent facultatif
+    Reader->>Issuer: GET /api/internal/ledger, Bearer technique
+    Issuer->>Issuer: Vérifier la signature et les claims
+    Issuer->>DB: Lire CAPTURE et REFUND dans la fenêtre UTC
+    DB-->>Issuer: Écritures définitives dans un ordre stable
+    Issuer-->>Reader: 200 et tableau JSON
+    Reader-->>Engine: Écritures validées ou exception technique
+```
+
+Les deux services reçoivent la même valeur Base64 d'au moins 32 octets
+via `RECONCILIATION_LEDGER_JWT_SECRET`. Utiliser un secret aléatoire
+dédié, indépendant de ceux du Switch, du User Service et de la signature
+de compensation. Injecter le secret dans les processus via la
+configuration privée de l'environnement. Pour Docker, Compose
+transmet cette variable et `ISSUER_LEDGER_BASE_URL`, qui vaut
+`http://issuer-core-service:8082` par défaut. En local, l'URL par défaut
+est `http://localhost:8082`. Les propriétés
+`reconciliation.issuer-ledger.connect-timeout` et
+`reconciliation.issuer-ledger.read-timeout` valent respectivement
+`2s` et `3s`. HTTP est réservé au développement isolé. Prévoir TLS
+avec validation de certificat et un accès réseau restreint hors de ce
+cadre. Aucune redirection n'est suivie.
+
+Le profil interne C proposé utilise HS256, `iss=cartati-reconciliation`,
+`sub=reconciliation-service`, `aud=issuer-core-service`,
+`role=ROLE_RECONCILIATION`, `token_type=SERVICE` et une validité
+d'émission de 300 secondes. Confirmer ces valeurs et la rotation du
+secret avec le binôme. La clé absente ou invalide ferme l'accès.
+Une erreur réseau, un timeout ou un HTTP 502, 503 ou 504 permet au plus
+une seconde tentative. Les autres statuts et les réponses malformées
+échouent sans résultat partiel. Les règles d'orchestration n'ont pas
+besoin de changer : le moteur propage l'échec et l'orchestrateur marque
+le batch FAILED.
+
+Une date valide sans mouvement retourne `200 []`. Les réponses
+`404` et `409` figurent dans le brouillon de contrat. La lecture
+actuelle n'a pas de scénario métier correspondant. La réponse est
+bornée par une seule journée. La pagination et les performances sur
+des volumes représentatifs restent à étudier avant un usage partagé.
+
+Pour un essai isolé, démarrer les deux services sur des bases dédiées,
+injecter le secret fictif, configurer l'URL de l'émetteur, puis vérifier
+les endpoints de santé. Appeler le lecteur depuis un test ou le futur
+moteur. Utiliser une date vide puis une date avec CAPTURE et REFUND,
+et vérifier la corrélation. Couper l'émetteur et vérifier l'exception
+technique. L'API documentée par Swagger requiert le JWT technique et
+`X-Correlation-ID`. Le secret ne doit figurer ni dans Swagger ni dans
+les arguments ou les journaux du test.
+
+Pour vérifier les deux services avec PostgreSQL 16 Testcontainers,
+exécuter depuis la racine :
+
+```powershell
+mvn -B "-Dcfl33.postgres.tests=true" "-Dreconciliation.postgres.tests=true" "-Dapi.version=1.44" test
+```

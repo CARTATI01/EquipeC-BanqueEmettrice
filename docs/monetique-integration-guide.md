@@ -757,3 +757,22 @@ avec les droits de son propriétaire, sans droit de lecture supplémentaire
 pour le rôle applicatif. Une anomalie historique fait échouer la migration.
 Synchroniser le contrat de cette seule route
 avec le frontend et Template-contract avant intégration.
+## CFL-96 — Consommation du ledger par Reconciliation
+
+Issuer Core expose `GET /api/internal/ledger?businessDate=YYYY-MM-DD`
+aux seuls JWT techniques Reconciliation. L'écriture CAPTURE réutilise
+l'identifiant d'opération de la capture, REFUND réutilise l'identifiant
+du remboursement et toutes deux conservent le transactionId d'origine.
+Les identifiants de carte et de compte facultatifs ne sont pas exposés
+par cette projection. Le statut courant provient du cumul des
+remboursements définitifs de la capture, conformément à la transition
+du binôme après remboursement intégral.
+
+La fenêtre interne utilise la date de l'écriture, de minuit UTC inclus à
+minuit UTC exclus le lendemain. Une capture entièrement remboursée reste
+visible. La lecture est cohérente à l'échelle de la requête, et une
+écriture ou un remboursement ajouté après cette lecture peut modifier un
+rejeu. La date d'origine des écritures tardives, le cutoff partagé et le
+gel d'un instant de référence restent à coordonner avec B. Voir le
+[guide Reconciliation](reconciliation-foundations.md) pour le lecteur,
+les claims et les règles d'échec.

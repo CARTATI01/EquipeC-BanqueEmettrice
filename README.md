@@ -325,6 +325,12 @@ avant le raccordement monétique. Les motifs d'audit sont des codes internes.
 
 ## Reconciliation Service
 
+Le lecteur interne du ledger appelle Issuer Core avec une identité JWT
+technique dédiée. Configurer `RECONCILIATION_LEDGER_JWT_SECRET` dans les
+deux services pour un essai isolé. Le
+[guide Reconciliation](./docs/reconciliation-foundations.md#cfl-96--lecture-du-ledger-dissuer-core)
+décrit le profil, les paramètres Docker et la conduite en cas d'échec.
+
 Le [guide de transmission Reconciliation](./docs/reconciliation-foundations.md)
 décrit les API, la configuration, les règles métier et les interfaces à
 raccorder au moteur. Le service écoute par défaut sur le port `8083`.

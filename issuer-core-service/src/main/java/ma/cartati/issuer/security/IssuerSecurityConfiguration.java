@@ -30,7 +30,8 @@ class IssuerSecurityConfiguration {
             AuditEventWriter audit, Environment environment,
             @Value("${issuer.identity.put-enabled:false}") boolean identityPutEnabled,
             @Value("${issuer.card.reveal.enabled:false}") boolean revealEnabled,
-            @Value("${issuer.card.reveal.allow-isolated-http:false}") boolean revealHttp) throws Exception {
+            @Value("${issuer.card.reveal.allow-isolated-http:false}") boolean revealHttp,
+            @Value("${RECONCILIATION_LEDGER_JWT_SECRET:}") String reconciliationSecret) throws Exception {
         var paths = PathPatternRequestMatcher.withDefaults();
         var readIdentity = paths.matcher(HttpMethod.GET, "/api/clients/{id}/identity");
         var writeIdentity = paths.matcher(HttpMethod.PUT, "/api/clients/{id}/identity");
@@ -58,6 +59,7 @@ class IssuerSecurityConfiguration {
         var revealRoutes = new OrRequestMatcher(revealRequest, revealConsume);
         var auditList = paths.matcher(HttpMethod.GET, "/api/audit/events");
         var auditDetail = paths.matcher(HttpMethod.GET, "/api/audit/events/{id}");
+        var internalLedger = paths.matcher(HttpMethod.GET, "/api/internal/ledger");
         var protectedRoutes = new OrRequestMatcher(auditList, auditDetail, readIdentity, writeIdentity, openAccount, listAccounts,
                 myAccounts, account, balance, blockAccount, unblockAccount, deposit, operations, issueClassic, issuePrepaid,
                 recharge, issueVirtual, myCards, listCards, card, prepaidBalance, opposeCard, closeCard);
@@ -100,6 +102,7 @@ class IssuerSecurityConfiguration {
                     routes.dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                             .requestMatchers(paths.matcher(HttpMethod.GET, "/actuator/health")).permitAll()
                             .requestMatchers(auditList, auditDetail).hasRole("ADMIN")
+                            .requestMatchers(internalLedger).hasRole("RECONCILIATION")
                             .requestMatchers(readIdentity).hasRole("AGENT")
                             .requestMatchers(writeIdentity).access(writeAuthorization)
                             .requestMatchers(openAccount, listAccounts, blockAccount, unblockAccount, deposit,
@@ -113,6 +116,8 @@ class IssuerSecurityConfiguration {
                 .addFilterBefore(new DelegatedBearerFilter(request -> protectedRoutes.matches(request)
                         || (revealEnabled && (request.isSecure() || revealHttp) && revealRoutes.matches(request)),
                         users, errors), AnonymousAuthenticationFilter.class)
+                .addFilterBefore(new ReconciliationBearerFilter(internalLedger, errors, reconciliationSecret),
+                        AnonymousAuthenticationFilter.class)
                 .build();
     }
 }
