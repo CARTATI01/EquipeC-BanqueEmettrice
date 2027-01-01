@@ -24,10 +24,14 @@ final class CompensationContentHash {
     }
 
     static String of(CompensationFile file) {
-        return of(new CompensationImportRequest(file.getFileId(), file.getBusinessDate(),
+        return of(contentOf(file));
+    }
+
+    static CompensationImportRequest contentOf(CompensationFile file) {
+        return new CompensationImportRequest(file.getFileId(), file.getBusinessDate(),
                 file.getEntries().stream().map(entry -> new CompensationImportRequest.Entry(entry.getOperationId(),
                         entry.getTransactionId(), entry.getAmount().movePointRight(2).longValueExact(),
-                        entry.getCurrency(), entry.getType())).toList()));
+                        entry.getCurrency(), entry.getType())).toList());
     }
 
     static String of(CompensationImportRequest request) {

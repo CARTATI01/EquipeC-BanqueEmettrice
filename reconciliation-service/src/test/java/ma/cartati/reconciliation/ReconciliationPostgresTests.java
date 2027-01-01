@@ -221,6 +221,28 @@ class ReconciliationPostgresTests {
     }
 
     @Test
+    void signedImportRejectsInvalidBusinessFieldsAndAcceptsZeroWithoutPromotingTheReceipt() throws Exception {
+        authorizeSwitch();
+        String id = "business-fields";
+        String valid = payload(id, "[" + jsonEntry(0) + "]");
+        var invalid = List.of(valid.replace("\"CAPTURE\"", "0"),
+                valid.replace("\"CAPTURE\"", "\"CANCEL\""),
+                valid.replace("\"amount\":0", "\"amount\":0.5"),
+                valid.replace("\"amount\":0", "\"amount\":9223372036854775808"),
+                valid.replace(DAY.toString(), "2026-02-30"),
+                valid.replace(id, " "));
+        for (var body : invalid) {
+            assertThat(body).isNotEqualTo(valid);
+            mvc.perform(importRequest(body, "business-fields-key"))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        }
+        assertThat(files.findByFileId(id)).isEmpty();
+        mvc.perform(importRequest(valid, "business-fields-key"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("RECEIVED"));
+        assertThat(files.findByFileId(id).orElseThrow().getStatus()).isEqualTo(CompensationFileStatus.RECEIVED);
+    }
+
+    @Test
     void rejectsBadEvidenceAndRollsBackBeforeConcurrentValidation() throws Exception {
         authorizeSwitch();
         String id = "integrity-concurrent";
@@ -238,6 +260,9 @@ class ReconciliationPostgresTests {
                 new CompensationIntegrityDecoder.Evidence(request, valid.checksumInput(), valid.checksum(),
                         valid.signatureInput(), wrongMac, 1, valid.totals()),
                 IntegrityFixtures.evidence(request, 1, IntegrityFixtures.captures(8)),
+                IntegrityFixtures.evidence(request, 2, IntegrityFixtures.captures(9)),
+                IntegrityFixtures.evidence(new CompensationImportRequest(id, DAY.minusDays(1), request.entries()),
+                        1, IntegrityFixtures.captures(9)),
                 IntegrityFixtures.evidence(integrityRequest(id, 10), 1, IntegrityFixtures.captures(10)))) {
             when(integrityDecoder.decode(any(byte[].class))).thenReturn(bad);
             assertThatThrownBy(() -> integrity.validate(id, new byte[0])).isInstanceOf(InvalidCompensationIntegrity.class);

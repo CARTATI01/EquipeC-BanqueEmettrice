@@ -22,12 +22,19 @@ désactivé par défaut et la route reste fermée sans cette configuration. Voir
 
 **C-REC-05 — Intégrité de la compensation.** Le validateur interne exige
 un checksum SHA-256 et un HMAC-SHA-256 sur des preuves fournies par un
-adaptateur de confiance. Il vérifie le contenu importé, le nombre de lignes
-et les totaux CAPTURE et REFUND par devise, doublons compris. Une preuve
+adaptateur de confiance. Sous verrou, il compare l'identifiant, la date
+métier et les lignes ordonnées à la preuve authentifiée, puis vérifie le
+nombre de lignes et les totaux CAPTURE et REFUND par devise, doublons
+compris. Le net interne est la différence des deux totaux, calculée en
+centimes entiers sans débordement. Les lignes tardives sont conservées
+pour le rapprochement. Le port interne attend zéro ligne et aucun total
+par devise pour un fichier vide. Une preuve
 invalide ne fait pas passer le fichier à VALIDATED. Aucun batch n'est admis
 sur cette base. Le profil HTTP vérifie le corps brut et la signature
 horodatée avant désérialisation. Son activation externe et le format
-des totaux déclarés restent à finaliser avec B.
+des déclarations restent à finaliser avec B. Le reçu historique
+`201 RECEIVED` est préservé. Voir `CompensationIntegrityTests` et
+`ReconciliationPostgresTests`.
 
 ## Exigences communes du cahier des charges
 

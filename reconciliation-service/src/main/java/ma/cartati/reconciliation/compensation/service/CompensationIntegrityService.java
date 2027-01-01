@@ -8,20 +8,14 @@ import ma.cartati.reconciliation.audit.enums.AuditOutcome;
 import ma.cartati.reconciliation.audit.service.ReconciliationAuditWriter;
 import ma.cartati.reconciliation.audit.entity.ReconciliationAuditEvent.Reason;
 import ma.cartati.reconciliation.compensation.entity.CompensationFile;
-import java.math.BigInteger;
-import java.util.HashMap;
-import ma.cartati.reconciliation.compensation.enums.CompensationEntryType;
 import ma.cartati.reconciliation.compensation.enums.CompensationFileStatus;
 import ma.cartati.reconciliation.compensation.repository.CompensationFileRepository;
-import ma.cartati.reconciliation.compensation.service.CompensationIntegrityDecoder.Evidence;
-import ma.cartati.reconciliation.compensation.service.CompensationIntegrityDecoder.Totals;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class CompensationIntegrityService {
-    private static final Totals ZERO = new Totals(BigInteger.ZERO, BigInteger.ZERO);
     private final CompensationFileRepository files;
     private final ObjectProvider<CompensationIntegrityDecoder> decoders;
     private final ObjectProvider<CompensationIntegrityCryptography> verifiers;
@@ -61,13 +55,13 @@ public class CompensationIntegrityService {
             throw new InvalidCompensationIntegrity();
         }
         verifier.verify(evidence);
-        verifyTotals(evidence);
-
         var file = files.findByFileIdForUpdate(fileId).orElseThrow(InvalidCompensationIntegrity::new);
+        var persisted = CompensationContentHash.contentOf(file);
         if (file.getStatus() == CompensationFileStatus.REJECTED
-                || !CompensationContentHash.of(file).equals(CompensationContentHash.of(evidence.content()))) {
+                || !persisted.equals(evidence.content())) {
             throw new InvalidCompensationIntegrity();
         }
+        CompensationBusinessSummary.calculate(persisted.entries()).verify(evidence);
         if (file.getStatus() == CompensationFileStatus.RECEIVED) {
             file.validate();
             audit.record(Actor.SYSTEM, null, AuditAction.FILE_VALIDATED, Resource.COMPENSATION_FILE,
@@ -91,22 +85,4 @@ public class CompensationIntegrityService {
         }
     }
 
-    static void verifyTotals(Evidence evidence) {
-        var entries = evidence.content().entries();
-        if (entries.size() != evidence.lineCount()) {
-            throw new InvalidCompensationIntegrity();
-        }
-        var actual = new HashMap<String, Totals>();
-        for (var entry : entries) {
-            var total = actual.getOrDefault(entry.currency(), ZERO);
-            var cents = BigInteger.valueOf(entry.amount());
-            var next = entry.type() == CompensationEntryType.CAPTURE
-                    ? new Totals(total.captures().add(cents), total.refunds())
-                    : new Totals(total.captures(), total.refunds().add(cents));
-            actual.put(entry.currency(), next);
-        }
-        if (!actual.equals(evidence.totals())) {
-            throw new InvalidCompensationIntegrity();
-        }
-    }
 }

@@ -41,11 +41,18 @@ class CompensationIntegrityTests {
         var body = request(List.of(entry, refund, entry));
         var totals = Map.of("MAD", new Totals(BigInteger.valueOf(Long.MAX_VALUE).multiply(BigInteger.TWO), BigInteger.ZERO),
                 "USD", new Totals(BigInteger.ZERO, BigInteger.valueOf(3)));
-        CompensationIntegrityService.verifyTotals(IntegrityFixtures.evidence(body, 3, totals));
-        CompensationIntegrityService.verifyTotals(IntegrityFixtures.evidence(request(List.of()), 0, Map.of()));
-        assertThatThrownBy(() -> CompensationIntegrityService.verifyTotals(IntegrityFixtures.evidence(body, 2, totals)))
+        var summary = CompensationBusinessSummary.calculate(body.entries());
+        summary.verify(IntegrityFixtures.evidence(body, 3, totals));
+        assertThat(summary.byCurrency().get("MAD").net()).isEqualTo(BigInteger.valueOf(Long.MAX_VALUE).multiply(BigInteger.TWO));
+        assertThat(summary.byCurrency().get("USD").net()).isEqualTo(BigInteger.valueOf(-3));
+        var empty = request(List.of());
+        CompensationBusinessSummary.calculate(empty.entries()).verify(IntegrityFixtures.evidence(empty, 0, Map.of()));
+        assertThatThrownBy(() -> summary.verify(IntegrityFixtures.evidence(body, 2, totals)))
                 .isInstanceOf(InvalidCompensationIntegrity.class);
-        assertThatThrownBy(() -> CompensationIntegrityService.verifyTotals(IntegrityFixtures.evidence(body, 3, Map.of())))
+        assertThatThrownBy(() -> summary.verify(IntegrityFixtures.evidence(body, 3, Map.of())))
+                .isInstanceOf(InvalidCompensationIntegrity.class);
+        var wrongRefund = Map.of("MAD", totals.get("MAD"), "USD", new Totals(BigInteger.ZERO, BigInteger.ONE));
+        assertThatThrownBy(() -> summary.verify(IntegrityFixtures.evidence(body, 3, wrongRefund)))
                 .isInstanceOf(InvalidCompensationIntegrity.class);
     }
 

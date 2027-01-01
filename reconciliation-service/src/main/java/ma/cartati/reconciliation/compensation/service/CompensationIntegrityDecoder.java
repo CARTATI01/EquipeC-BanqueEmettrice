@@ -13,7 +13,11 @@ public interface CompensationIntegrityDecoder {
      */
     Evidence decode(byte[] envelope);
 
-    record Totals(BigInteger captures, BigInteger refunds) {}
+    record Totals(BigInteger captures, BigInteger refunds) {
+        public BigInteger net() {
+            return captures.subtract(refunds);
+        }
+    }
 
     record Evidence(CompensationImportRequest content, byte[] checksumInput, byte[] checksum,
             byte[] signatureInput, byte[] signature, long lineCount, Map<String, Totals> totals) {

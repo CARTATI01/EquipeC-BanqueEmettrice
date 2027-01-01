@@ -25,7 +25,7 @@ public record CompensationImportRequest(
             @NotBlank @JsonDeserialize(using = StrictString.class) String transactionId,
             @NotNull @PositiveOrZero @JsonDeserialize(using = StrictLong.class) Long amount,
             @NotNull @Size(min = 3, max = 3) @JsonDeserialize(using = StrictString.class) String currency,
-            @NotNull CompensationEntryType type) {}
+            @NotNull @JsonDeserialize(using = StrictEntryType.class) CompensationEntryType type) {}
 
     public static final class StrictString extends StdDeserializer<String> {
         public StrictString() { super(String.class); }
@@ -62,6 +62,20 @@ public record CompensationImportRequest(
                 return (Long) context.handleUnexpectedToken(Long.class, parser);
             }
             return parser.getLongValue();
+        }
+    }
+
+    public static final class StrictEntryType extends StdDeserializer<CompensationEntryType> {
+        public StrictEntryType() { super(CompensationEntryType.class); }
+
+        @Override
+        public CompensationEntryType deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+            String value = new StrictString().deserialize(parser, context);
+            try {
+                return CompensationEntryType.valueOf(value);
+            } catch (IllegalArgumentException failure) {
+                return context.reportInputMismatch(CompensationEntryType.class, "Invalid compensation operation type");
+            }
         }
     }
 }

@@ -183,12 +183,19 @@ après décodage, distincte de tout secret JWT. Le profil par défaut
 laisse la vérification désactivée et aucun adaptateur B–C n'est
 fourni en production.
 
-`CompensationIntegrityService.validate` vérifie le nombre de lignes,
-recalcule les totaux CAPTURE et REFUND en centimes par devise sans
-débordement, puis compare le contenu authentifié au contenu immuable
-importé. Les doublons contribuent au compte et aux totaux. Pour un fichier
-vide, le port interne attend zéro ligne et une carte des totaux vide. La
-transition vers VALIDATED se fait sous verrou dans une transaction.
+`CompensationIntegrityService.validate` vérifie les preuves, puis verrouille
+le fichier et compare son identifiant, sa date métier et chaque ligne
+ordonnée au contenu authentifié. Il calcule sur les lignes persistées le
+nombre de lignes, les captures, les remboursements et le net
+(captures − remboursements) par devise. Les agrégats internes utilisent
+des centimes entiers avec `BigInteger`, même si leur somme dépasse int64.
+Le validateur compare le compte et les deux totaux bruts déclarés. Le
+net est dérivé de ces totaux et aucun net déclaré indépendant n'est
+vérifié. Chaque doublon contribue au compte et aux totaux. Les lignes sont
+conservées sans filtre temporel en attendant le traitement des opérations
+tardives. Le port interne représente le fichier vide par zéro ligne et
+une carte de totaux vide. La transition vers VALIDATED et son audit de
+succès partagent la même transaction.
 Une preuve invalide laisse le fichier RECEIVED, ce qui permet une
 nouvelle tentative fiable sans autoriser de batch. Le reçu HTTP initial
 reste RECEIVED lors d'un rejeu d'import. Aucune preuve, clé ou valeur
@@ -198,6 +205,10 @@ Le profil d'en-têtes ne fournit pas de nombre de lignes ni de totaux
 déclarés. L'import signé reste au statut RECEIVED. Le passage à VALIDATED
 reste réservé au validateur complet qui reçoit ces preuves via son port
 interne. Aucun changement de schéma n'est nécessaire.
+Le reçu HTTP reste `201 {"fileId": "...", "status": "RECEIVED"}` même
+après validation ou rejeu identique. Aucun champ d'agrégat n'est ajouté
+au reçu ou au JSON soumis. La compatibilité avec le vrai Switch reste
+à vérifier en intégration une fois le format des déclarations convenu.
 
 ## Configuration et points ouverts
 
