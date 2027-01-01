@@ -50,7 +50,20 @@ class IssuerOpenApiTests extends IsolatedH2IntegrationTest {
         JsonNode api = mapper.readTree(result.getResponse().getContentAsByteArray());
         assertThat(api.path("openapi").asText()).startsWith("3.0.");
         var paths = api.path("paths");
+        assertThat(api.at("/components/securitySchemes/IssuerbearerAuth/scheme").asText()).isEqualTo("bearer");
+        assertThat(api.at("/components/schemas/Otp/properties/otp/example").asText()).isEqualTo("******");
+        paths.fields().forEachRemaining(entry -> {
+            if (entry.getKey().startsWith("/api/authorizations") || entry.getKey().startsWith("/api/transactions/")) {
+                var op = entry.getValue().path("post");
+                assertThat(op.at("/security/0/IssuerbearerAuth").isArray()).isTrue();
+                assertThat(op.at("/responses/200/content/application~1json/schema/$ref").asText())
+                        .isEqualTo("#/components/schemas/Decision");
+            }
+        });
         assertThat(paths.fieldNames()).toIterable().containsExactlyInAnyOrder("/api/accounts",
+                "/api/authorizations", "/api/authorizations/{transactionId}/otp",
+                "/api/transactions/{transactionId}/capture", "/api/transactions/{transactionId}/reversal",
+                "/api/transactions/{transactionId}/refunds",
                 "/api/accounts/me", "/api/accounts/{id}", "/api/accounts/{id}/balance", "/api/clients/{id}/identity",
                 "/api/accounts/{id}/block", "/api/accounts/{id}/unblock", "/api/accounts/{id}/deposits",
                 "/api/accounts/{id}/operations", "/api/audit/events", "/api/audit/events/{id}",

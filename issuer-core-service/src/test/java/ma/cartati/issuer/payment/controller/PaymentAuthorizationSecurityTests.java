@@ -72,6 +72,35 @@ class PaymentAuthorizationSecurityTests extends IsolatedH2IntegrationTest {
     }
 
     @Test
+    void swaggerPaymentDefinitionsMatchTheSwitchContract() throws Exception {
+        var reference = contract();
+        try (var input = getClass().getResourceAsStream("/openapi/payments.yaml")) {
+            var published = new YAMLMapper().readTree(input);
+            assertThat(published.at("/info/version")).isEqualTo(reference.at("/info/version"));
+            assertThat(published.path("paths").size()).isEqualTo(5);
+            assertThat(published.findValues("otp")).filteredOn(JsonNode::isTextual)
+                    .extracting(JsonNode::asText).containsExactly("******");
+            assertThat(published.findValues("encryptedCardData")).filteredOn(JsonNode::isTextual)
+                    .extracting(JsonNode::asText).containsOnly("<JWE masque>");
+            removeExamples(reference);
+            removeExamples(published);
+            published.path("paths").fields().forEachRemaining(path ->
+                    assertThat(path.getValue()).as(path.getKey()).isEqualTo(reference.path("paths").path(path.getKey())));
+            published.path("components").fields().forEachRemaining(group ->
+                    group.getValue().fields().forEachRemaining(item ->
+                            assertThat(item.getValue()).as(item.getKey())
+                                    .isEqualTo(reference.path("components").path(group.getKey()).path(item.getKey()))));
+        }
+    }
+
+    private static void removeExamples(JsonNode node) {
+        if (node instanceof com.fasterxml.jackson.databind.node.ObjectNode object) {
+            object.remove(List.of("example", "examples"));
+        }
+        node.forEach(PaymentAuthorizationSecurityTests::removeExamples);
+    }
+
+    @Test
     void contractCoversAllIssuerDecisions() throws Exception {
         var decision = contract().at("/components/schemas/Decision");
         assertThat(strings(decision.path("required"))).containsExactlyInAnyOrder("transactionId", "status");

@@ -30,6 +30,40 @@ import org.springframework.context.annotation.Profile;
 class IssuerOpenApiConfiguration {
 
     @Bean
+    OpenApiCustomizer paymentOperations() throws java.io.IOException {
+        // Keep the explicit contract projection separate from inferred controller models.
+        OpenAPI payments;
+        try (var input = new org.springframework.core.io.ClassPathResource("openapi/payments.yaml").getInputStream()) {
+            payments = io.swagger.v3.core.util.Yaml.mapper().readValue(input, OpenAPI.class);
+        }
+        return api -> {
+            var target = api.getComponents();
+            var source = payments.getComponents();
+            source.getSchemas().forEach(target::addSchemas);
+            source.getParameters().forEach(target::addParameters);
+            source.getResponses().forEach(target::addResponses);
+            source.getSecuritySchemes().forEach(target::addSecuritySchemes);
+            payments.getPaths().forEach(api::path);
+            api.addTagsItem(new Tag().name("Paiements B-C").description("""
+                    Contrat 0.2.1-draft. JWT de service du Switch requis. Montants entiers en centimes,
+                    dates ISO 8601 UTC. Les valeurs OTP et JWE masquées sont à remplacer en environnement de test.
+
+                    L’autorisation peut être REFUSEE, AUTORISEE avec réservation ou EN_ATTENTE avec
+                    génération interne de l’OTP sans réservation. La confirmation peut maintenir l’attente,
+                    refuser ou autoriser après un nouveau contrôle des fonds. La capture intégrale
+                    transforme la réservation en débit (CAPTUREE). Le reversal annule une attente ou
+                    libère une réservation (ANNULEE). Un remboursement partiel conserve CAPTUREE,
+                    le remboursement du solde passe à REMBOURSEE.
+
+                    Rejouer à clé et contenu identiques. Un changement de contenu sous la même clé
+                    entraîne HTTP 409. Délais proposés pour l’autorisation, à confirmer entre équipes,
+                    5 s de B vers C et 10 s de A vers B. Après timeout, B demande un reversal idempotent.
+                    Les délais maximums des autres appels restent à convenir.
+                    """));
+        };
+    }
+
+    @Bean
     OpenAPI issuerOpenApi() {
         var components = new Components().addSecuritySchemes("bearerAuth",
                 new SecurityScheme().type(SecurityScheme.Type.HTTP).scheme("bearer").bearerFormat("JWT"));

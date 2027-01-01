@@ -123,6 +123,22 @@ raccordement, convenir aussi du lien entre l'enveloppe et le contexte
 transactionnel, du comportement en cas de rechiffrement lors d'une reprise
 et du mapping des refus vers A.
 
+### Consulter les paiements dans Swagger UI
+
+En développement isolé, ajouter le profil `swagger` au profil habituel
+(`local,swagger` ou `docker,swagger`). Ouvrir `/swagger-ui/index.html`
+sur l’hôte et le port d’Issuer Core puis déplier **Paiements B-C**.
+Le document OpenAPI 3 est disponible sous `/v3/api-docs` et
+`/v3/api-docs.yaml`. Les appels métier exigent un JWT du Switch.
+Les exemples OTP et JWE sont volontairement masqués et non exécutables tels quels.
+
+La [vue Swagger](../issuer-core-service/src/main/resources/openapi/payments.yaml)
+est embarquée dans le module pour permettre sa construction Docker autonome.
+Après validation interéquipes d’un changement, mettre à jour les opérations et
+composants correspondants du contrat et de cette vue. La suite
+`PaymentAuthorizationSecurityTests` compare les définitions hors exemples.
+`IssuerOpenApiTests` contrôle le document servi et les ressources de Swagger UI.
+
 ### CFL-74 — Couverture du contrat externe 0.2.1-draft
 
 Le [brouillon B–C](../contracts/equipe-c-external-openapi-0.2.1-draft.yaml)
