@@ -38,6 +38,7 @@ import ma.cartati.reconciliation.report.entity.ReconciliationReport;
 import ma.cartati.reconciliation.report.repository.ReconciliationReportRepository;
 import ma.cartati.reconciliation.reconciliation.enums.ReconciliationBatchStatus;
 import ma.cartati.reconciliation.reconciliation.repository.ReconciliationBatchRepository;
+import ma.cartati.reconciliation.reconciliation.service.ReconciliationClassification;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -76,6 +77,7 @@ class ReconciliationPostgresTests {
     @Autowired CompensationFileRepository files;
     @Autowired CompensationEntryRepository entries;
     @Autowired ReconciliationBatchRepository batches;
+    @Autowired ReconciliationClassification classification;
     @Autowired ReconciliationResultRepository results;
     @Autowired DiscrepancyRepository discrepancies;
     @Autowired ReconciliationReportRepository reports;
@@ -475,8 +477,11 @@ class ReconciliationPostgresTests {
     }
 
     private ReconciliationBatch runningBatch() {
-        var file = files.save(new CompensationFile(UUID.randomUUID().toString(), DAY,
-                List.of(entry(BigDecimal.ONE), entry(BigDecimal.ONE)), NOW));
+        return runningBatch(List.of(entry(BigDecimal.ONE), entry(BigDecimal.ONE)));
+    }
+
+    private ReconciliationBatch runningBatch(List<CompensationEntry.Input> lines) {
+        var file = files.save(new CompensationFile(UUID.randomUUID().toString(), DAY, lines, NOW));
         var tx = new TransactionTemplate(transactions);
         tx.executeWithoutResult(status -> files.findByFileId(file.getFileId()).orElseThrow().validate());
         var batch = batches.save(new ReconciliationBatch(file, NOW));
@@ -562,6 +567,27 @@ class ReconciliationPostgresTests {
             assertThat(jdbc.queryForObject("SELECT has_table_privilege(current_user, ?, 'UPDATE, DELETE, TRUNCATE')",
                     Boolean.class, table)).isFalse();
         }
+    }
+
+    @Test
+    void classificationCommitsOrRollsBackAllObservationsWithCaller() {
+        var batch = runningBatch(List.of(entry(BigDecimal.ONE),
+                new CompensationEntry.Input("other", "TX-B", BigDecimal.TEN, "MAD", CompensationEntryType.CAPTURE)));
+        var ledger = List.of(new LedgerSnapshot("S1", "OP-B", "TX-A", CompensationEntryType.CAPTURE,
+                LedgerSnapshot.Direction.DEBIT, LedgerSnapshot.TransactionStatus.CAPTUREE, BigDecimal.ONE, "MAD", NOW));
+        var page = PageRequest.of(0, 10);
+        var tx = new TransactionTemplate(transactions);
+        tx.executeWithoutResult(status -> {
+            classification.classify(batch.getId(), DAY, ledger, NOW);
+            assertThat(discrepancies.findByResult_Batch_IdOrderByIdAsc(batch.getId(), page).getContent()).hasSize(1);
+            status.setRollbackOnly();
+        });
+        assertThat(results.findByBatch_IdOrderByIdAsc(batch.getId(), page).getContent()).isEmpty();
+        tx.executeWithoutResult(status -> classification.classify(batch.getId(), DAY, ledger, NOW));
+        assertThat(results.findByBatch_IdOrderByIdAsc(batch.getId(), page).getContent())
+                .extracting(ReconciliationResult::isMatched).containsExactlyInAnyOrder(true, false);
+        assertThat(discrepancies.findByResult_Batch_IdOrderByIdAsc(batch.getId(), page).getContent())
+                .extracting(Discrepancy::getType).containsExactly(DiscrepancyType.MISSING_IN_ISSUER);
     }
 
     private static CompensationEntry.Input entry(BigDecimal amount) {

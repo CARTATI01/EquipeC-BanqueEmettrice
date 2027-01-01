@@ -13,6 +13,10 @@ Les règles **établies** ci-dessous proviennent du [contrat interne](../contrac
 Les **propositions** ne valent pas accord entre équipes. Le contrat externe
 B–C n’est pas présent dans cette copie du dépôt. Le format B décrit ici
 est celui de [CompensationImportRequest](../reconciliation-service/src/main/java/ma/cartati/reconciliation/compensation/dto/CompensationImportRequest.java).
+Le brouillon externe `contracts/equipe-c-external-openapi-0.2.1-draft.yaml`
+consulté au commit `148e3ac` précise que la référence de compensation d’un
+remboursement reprend exactement `refundId`. Il ne garantit pas l’unicité
+globale entre sources et types. La confirmation avec B reste ouverte.
 
 ## 1. Périmètre établi
 
@@ -70,6 +74,27 @@ ou par `transactionId` seul.
    du groupe opposé. Si plusieurs sources ou types peuvent légitimement
    partager la référence, suspendre la conclusion sur ce groupe jusqu’à
    clarification de la clé. Ne pas publier un résultat définitif ambigu.
+
+### Comportement du moteur local
+
+`ReconciliationMatcher.compare` attend le fichier validé du batch et la liste
+complète des écritures C pour la même date métier. L’appelant doit vérifier
+la complétude et le périmètre avant l’appel. Un journal indisponible ne doit
+jamais être remplacé par une liste vide. La comparaison utilise les références
+exactes et conserve l’ordre B puis les opérations présentes uniquement chez C.
+Elle tient les deux sources en mémoire pour détecter les répétitions sur toute
+la journée. Une paire peut produire plusieurs motifs et un seul résultat.
+
+Si une référence apparaît plusieurs fois d’un côté, le moteur lève
+`AmbiguousOperations` avant toute publication. Les lignes originales sont
+conservées. Cette précaution ne qualifie pas automatiquement le groupe de
+`DUPLICATE`. Les règles de désambiguïsation restent à valider. Aucun
+`STATUS_MISMATCH` n’est déduit de l’absence de statut chez B.
+
+`ReconciliationClassification.classify` requiert un batch `RUNNING` et une
+transaction existante. Elle persiste les résultats et leurs motifs dans
+cette transaction. Le raccordement au moteur de batch, la récupération
+effective du journal et la génération des rapports restent séparés.
 
 ### Catégories du contrat et conditions de détection proposées
 
