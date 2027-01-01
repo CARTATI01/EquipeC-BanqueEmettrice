@@ -8,6 +8,8 @@ import ma.cartati.reconciliation.compensation.service.CompensationImportService;
 import ma.cartati.reconciliation.security.CompensationSecurityConfiguration;
 import ma.cartati.reconciliation.reconciliation.controller.ReconciliationBatchController;
 import ma.cartati.reconciliation.reconciliation.service.BatchRejected;
+import ma.cartati.reconciliation.discrepancy.controller.DiscrepancyController;
+import ma.cartati.reconciliation.discrepancy.service.DiscrepancyService;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -18,8 +20,18 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
 @RestControllerAdvice(assignableTypes = {CompensationImportController.class, ReconciliationBatchController.class,
-        ReconciliationAuditController.class})
+        ReconciliationAuditController.class, DiscrepancyController.class})
 public class CompensationImportErrors {
+    @ExceptionHandler(DiscrepancyService.Missing.class)
+    ResponseEntity<Error> discrepancyMissing() {
+        return error(HttpStatus.NOT_FOUND, "DISCREPANCY_NOT_FOUND", "Écart introuvable");
+    }
+
+    @ExceptionHandler(DiscrepancyService.Conflict.class)
+    ResponseEntity<Error> resolutionConflict() {
+        return error(HttpStatus.CONFLICT, "IDEMPOTENCY_CONFLICT", "Résolution incompatible");
+    }
+
     @ExceptionHandler({MethodArgumentNotValidException.class, HttpMessageNotReadableException.class,
             ma.cartati.reconciliation.compensation.service.InvalidCompensationIntegrity.class,
             IllegalArgumentException.class, org.springframework.web.method.annotation.MethodArgumentTypeMismatchException.class})

@@ -70,11 +70,23 @@ class ReconciliationMatcherTests {
     void refusesAmbiguityOnEitherSideWithoutDiscardingOriginalRows() {
         var a = line("A", CAPTURE, "5");
         var b = line("B", REFUND, "2");
-        var batch = batch(a, a, b);
+        var batch = batch(a, line("A", CAPTURE, "6"), b);
         assertThatThrownBy(() -> matcher.compare(batch, DAY, List.of(row(a), row(b), row(b)), NOW))
                 .isInstanceOfSatisfying(ReconciliationMatcher.AmbiguousOperations.class,
                         error -> assertThat(error.references()).containsExactlyInAnyOrder("A", "B"));
         assertThat(batch.getFile().getEntries()).hasSize(3);
+    }
+
+    @Test
+    void identicalSwitchLinesProduceOneGroupFindingAndKeepEveryOccurrence() {
+        var a = line("A", CAPTURE, "100");
+        var result = matcher.compare(batch(a, a), DAY, List.of(row(a)), NOW);
+        assertThat(result.results()).hasSize(2).noneMatch(ReconciliationResult::isMatched);
+        assertThat(result.results()).extracting(r -> r.getEntry().getPosition()).containsExactly(0, 1);
+        assertThat(result.discrepancies()).extracting(Discrepancy::getType).containsExactly(DUPLICATE);
+        var absent = matcher.compare(batch(a, a), DAY, List.of(), NOW);
+        assertThat(absent.discrepancies()).extracting(Discrepancy::getType)
+                .containsExactlyInAnyOrder(DUPLICATE, MISSING_IN_ISSUER);
     }
 
     @Test

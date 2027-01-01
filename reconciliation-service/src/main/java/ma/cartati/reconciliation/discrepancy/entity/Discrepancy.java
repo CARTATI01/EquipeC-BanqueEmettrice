@@ -7,10 +7,10 @@ import java.util.UUID;
 import ma.cartati.reconciliation.discrepancy.enums.DiscrepancyStatus;
 import ma.cartati.reconciliation.discrepancy.enums.DiscrepancyType;
 import ma.cartati.reconciliation.reconciliation.entity.ReconciliationResult;
-import org.hibernate.annotations.Immutable;
+import org.hibernate.annotations.DynamicUpdate;
 
 @Entity
-@Immutable
+@DynamicUpdate
 @Table(name = "reconciliation_discrepancies")
 public class Discrepancy {
     @Id @GeneratedValue(strategy = GenerationType.UUID)
@@ -35,6 +35,11 @@ public class Discrepancy {
         this.type = Objects.requireNonNull(type);
         this.status = DiscrepancyStatus.DETECTED;
         this.detectedAt = Objects.requireNonNull(detectedAt);
+    }
+
+    public void resolve() {
+        if (status != DiscrepancyStatus.DETECTED) throw new IllegalStateException("Invalid discrepancy transition");
+        status = DiscrepancyStatus.RESOLVED;
     }
 
     public UUID getId() { return id; }

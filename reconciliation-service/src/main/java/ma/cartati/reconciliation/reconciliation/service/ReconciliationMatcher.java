@@ -42,11 +42,13 @@ public class ReconciliationMatcher {
         }
         Objects.requireNonNull(recordedAt);
         Objects.requireNonNull(completeLedger);
-        var expected = new LinkedHashMap<String, CompensationEntry>();
+        var expected = new LinkedHashMap<String, List<CompensationEntry>>();
         var actual = new LinkedHashMap<String, LedgerSnapshot>();
         var ambiguous = new LinkedHashSet<String>();
         for (var entry : file.getEntries()) {
-            if (expected.putIfAbsent(entry.getOperationId(), entry) != null) ambiguous.add(entry.getOperationId());
+            var group = expected.computeIfAbsent(entry.getOperationId(), ignored -> new ArrayList<>());
+            if (!group.isEmpty() && !identical(group.getFirst(), entry)) ambiguous.add(entry.getOperationId());
+            group.add(entry);
         }
         for (var row : completeLedger) {
             if (actual.putIfAbsent(row.getOperationId(), row) != null) ambiguous.add(row.getOperationId());
@@ -58,8 +60,26 @@ public class ReconciliationMatcher {
         var references = new LinkedHashSet<>(expected.keySet());
         references.addAll(actual.keySet());
         for (String reference : references) {
-            var entry = expected.get(reference);
+            var group = expected.getOrDefault(reference, List.of());
+            var entry = group.isEmpty() ? null : group.getFirst();
             var row = actual.get(reference);
+            if (group.size() > 1) {
+                // The first B position anchors group findings. No occurrence is classified as matched.
+                var anchor = new ReconciliationResult(batch, entry, row, false, recordedAt);
+                results.add(anchor);
+                discrepancies.add(new Discrepancy(anchor, DiscrepancyType.DUPLICATE, recordedAt));
+                if (row == null) {
+                    discrepancies.add(new Discrepancy(anchor, DiscrepancyType.MISSING_IN_ISSUER, recordedAt));
+                } else {
+                    for (var type : OperationComparison.differences(entry, row)) {
+                        discrepancies.add(new Discrepancy(anchor, type, recordedAt));
+                    }
+                }
+                for (int index = 1; index < group.size(); index++) {
+                    results.add(new ReconciliationResult(batch, group.get(index), null, false, recordedAt));
+                }
+                continue;
+            }
             Set<DiscrepancyType> differences;
             if (entry == null) differences = Set.of(DiscrepancyType.MISSING_IN_CLEARING);
             else if (row == null) differences = Set.of(DiscrepancyType.MISSING_IN_ISSUER);
@@ -69,5 +89,10 @@ public class ReconciliationMatcher {
             for (var type : differences) discrepancies.add(new Discrepancy(result, type, recordedAt));
         }
         return new Comparison(results, discrepancies);
+    }
+
+    private static boolean identical(CompensationEntry a, CompensationEntry b) {
+        return a.getTransactionId().equals(b.getTransactionId()) && a.getType() == b.getType()
+                && a.getCurrency().equals(b.getCurrency()) && a.getAmount().compareTo(b.getAmount()) == 0;
     }
 }

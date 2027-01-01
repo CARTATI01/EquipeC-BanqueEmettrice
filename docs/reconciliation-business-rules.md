@@ -85,10 +85,14 @@ exactes et conserve l’ordre B puis les opérations présentes uniquement chez 
 Elle tient les deux sources en mémoire pour détecter les répétitions sur toute
 la journée. Une paire peut produire plusieurs motifs et un seul résultat.
 
-Si une référence apparaît plusieurs fois d’un côté, le moteur lève
-`AmbiguousOperations` avant toute publication. Les lignes originales sont
-conservées. Cette précaution ne qualifie pas automatiquement le groupe de
-`DUPLICATE`. Les règles de désambiguïsation restent à valider. Aucun
+Pour CFL-102, les lignes B de même référence, transaction, type, devise
+et montant produisent un seul `DUPLICATE` par groupe. La première position
+porte les motifs du groupe et l’éventuelle écriture C. Toutes les positions
+sont conservées et aucune n’est comptée comme rapprochée. L’absence de C
+ou une différence avec C reste signalée une seule fois. Cette convention
+locale reste à confirmer avec B. Toute répétition côté C ou toute référence
+B répétée avec des contenus différents déclenche `AmbiguousOperations`
+avant publication. Aucun
 `STATUS_MISMATCH` n’est déduit de l’absence de statut chez B.
 
 `ReconciliationClassification.classify` requiert un batch `RUNNING` et une
@@ -115,18 +119,15 @@ vérification, sans créer une nouvelle catégorie d’API.
 
 ## 3. Cycle de vie et traçabilité
 
-Le contrat énumère quatre états. **Transitions proposées à l’équipe C** :
+Le contrat énumère quatre états. CFL-102 applique les transitions suivantes.
 
 | Départ | Arrivée | Condition |
 |---|---|---|
 | Détection initiale | `DETECTED` | Résultat du moteur persisté avec son batch. |
-| `DETECTED` | `UNDER_REVIEW` | Prise en charge par un administrateur autorisé. |
-| `UNDER_REVIEW` | `CORRECTED` | Correction externe vérifiée et référencée. |
-| `CORRECTED` | `RESOLVED` | Contrôle de la correction et justification de clôture. |
-| `UNDER_REVIEW` | `RESOLVED` | Écart expliqué sans correction, avec justification vérifiable. |
+| `DETECTED` | `RESOLVED` | Un ADMIN actif a vérifié l’écart et fourni une justification. |
 
-Proposer `RESOLVED` comme état terminal. Toute autre transition, dont la
-réouverture, reste hors du circuit proposé. Le contrat ne prévoit qu’une
+`RESOLVED` est terminal. `UNDER_REVIEW` et `CORRECTED` restent réservés.
+La réouverture est interdite. Le contrat ne prévoit qu’une
 route de résolution avec commentaire obligatoire et clé d’idempotence.
 Les modalités de prise en charge et de correction restent à valider avant
 toute extension. Une résolution ne modifie ni solde, ni journal, ni fichier B.
@@ -178,10 +179,10 @@ restitution. En cas de dépassement, ne jamais tronquer ni saturer.
   `RUNNING`, `COMPLETED` et `FAILED`. Un batch terminé avec écarts reste
   `COMPLETED`. Après arrêt entre commit et clôture, vérifier les résultats
   persistés avant toute reprise. Aucune relance automatique décidée ici.
-- **Résolution proposée.** Même acteur, même écart, même clé et même
+- **Résolution CFL-102.** Même acteur, même écart, même clé et même
   commentaire rendent la décision initiale sans nouvelle transition ni
-  nouvel audit de succès. Contenu modifié sous la même clé : conflit à valider.
-  Définir avant implémentation les champs autorisés du hash et du snapshot.
+  nouvel audit de succès. Un changement de contenu sous la même clé entraîne
+  HTTP 409. Voir les [règles de persistance](reconciliation-persistence.md).
 
 ## 6. Cas de recette fictifs
 

@@ -33,6 +33,23 @@ public class ReconciliationAuditRepository {
         this.jdbc = jdbc;
     }
 
+    public void insertResolution(UUID discrepancy, UUID admin, Instant time, String comment,
+                                 String keyHash, String requestHash) {
+        jdbc.sql("""
+                INSERT INTO discrepancy_resolutions
+                (discrepancy_id, actor_id, resolved_at, justification, key_hash, request_hash)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """).params(discrepancy, admin, time.atOffset(java.time.ZoneOffset.UTC), comment, keyHash, requestHash)
+                .update();
+    }
+
+    public boolean isResolutionReplay(UUID discrepancy, UUID admin, String keyHash, String requestHash) {
+        return jdbc.sql("""
+                SELECT discrepancy_id FROM discrepancy_resolutions
+                WHERE discrepancy_id = ? AND actor_id = ? AND key_hash = ? AND request_hash = ?
+                """).params(discrepancy, admin, keyHash, requestHash).query(UUID.class).optional().isPresent();
+    }
+
     public void insert(ReconciliationAuditEvent event) {
         jdbc.sql("""
                 INSERT INTO reconciliation_audit_events

@@ -22,6 +22,12 @@ public class ReconciliationAuditWriter {
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
+    public void recordResolution(UUID discrepancy, UUID admin, Instant time, String comment,
+                                 String keyHash, String requestHash) {
+        events.insertResolution(discrepancy, admin, time, comment, keyHash, requestHash);
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
     public void record(Actor actor, UUID actorId, AuditAction action, Resource resource, UUID resourceId,
             AuditOutcome outcome, Reason reason) {
         events.insert(new ReconciliationAuditEvent(UUID.randomUUID(), actor, actorId, action, resource,

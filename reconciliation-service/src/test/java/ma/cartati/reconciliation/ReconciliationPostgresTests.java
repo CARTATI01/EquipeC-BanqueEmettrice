@@ -80,6 +80,7 @@ class ReconciliationPostgresTests {
     @Autowired ReconciliationClassification classification;
     @Autowired ReconciliationResultRepository results;
     @Autowired DiscrepancyRepository discrepancies;
+    @Autowired ma.cartati.reconciliation.discrepancy.service.DiscrepancyService discrepancyService;
     @Autowired ReconciliationReportRepository reports;
     @Autowired JdbcTemplate jdbc;
     @Autowired PlatformTransactionManager transactions;
@@ -588,6 +589,110 @@ class ReconciliationPostgresTests {
                 .extracting(ReconciliationResult::isMatched).containsExactlyInAnyOrder(true, false);
         assertThat(discrepancies.findByResult_Batch_IdOrderByIdAsc(batch.getId(), page).getContent())
                 .extracting(Discrepancy::getType).containsExactly(DiscrepancyType.MISSING_IN_ISSUER);
+    }
+
+    @Test
+    void discrepanciesAreAdminOnlyAndDistinguishMissingFromEmpty() throws Exception {
+        var batch = runningBatch(List.of(entry(new BigDecimal("11.23"))));
+        String path = "/api/reconciliation/batches/{id}/discrepancies";
+        String admin = "Bearer fictional-admin";
+        when(batchAdmins.requireAdmin("fictional-admin")).thenReturn(UUID.randomUUID());
+        when(batchAdmins.requireAdmin("fictional-agent"))
+                .thenThrow(new ma.cartati.reconciliation.security.CompensationSecurityConfiguration.Forbidden());
+        mvc.perform(get(path, batch.getId())).andExpect(status().isUnauthorized());
+        mvc.perform(get(path, batch.getId()).header("Authorization", "Bearer fictional-agent"))
+                .andExpect(status().isForbidden());
+        mvc.perform(get(path, UUID.randomUUID()).header("Authorization", admin)).andExpect(status().isNotFound());
+        mvc.perform(get(path, batch.getId()).header("Authorization", admin))
+                .andExpect(status().isOk()).andExpect(content().json("[]"));
+        var actual = new LedgerSnapshot("S1", "OP-B", "TX-A", CompensationEntryType.CAPTURE,
+                LedgerSnapshot.Direction.DEBIT, LedgerSnapshot.TransactionStatus.CAPTUREE, BigDecimal.TEN, "MAD", NOW);
+        new TransactionTemplate(transactions).executeWithoutResult(tx ->
+                classification.classify(batch.getId(), DAY, List.of(actual), NOW));
+        mvc.perform(get(path, batch.getId()).header("Authorization", admin))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$[0].operationId").value("OP-B"))
+                .andExpect(jsonPath("$[0].type").value("AMOUNT_MISMATCH"))
+                .andExpect(jsonPath("$[0].expectedAmount").value(1123))
+                .andExpect(jsonPath("$[0].actualAmount").value(1000))
+                .andExpect(jsonPath("$[0].difference").value(-123))
+                .andExpect(jsonPath("$[0].status").value("DETECTED"))
+                .andExpect(jsonPath("$[0].fundingSourceId").doesNotExist());
+    }
+
+    private UUID detectedDiscrepancy() {
+        var batch = runningBatch(List.of(entry(BigDecimal.ONE)));
+        return new TransactionTemplate(transactions).execute(tx ->
+                classification.classify(batch.getId(), DAY, List.of(), Instant.EPOCH)
+                        .discrepancies().getFirst().getId());
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder resolution(
+            UUID id, String key, String comment) {
+        return post("/api/reconciliation/discrepancies/{id}/resolution", id)
+                .header("Idempotency-Key", key).contentType("application/json")
+                .content("{\"comment\":\"" + comment + "\"}");
+    }
+
+    @Test
+    void resolutionRequiresAdminJustificationAndStableKeyAndNeverReturnsComment() throws Exception {
+        var id = detectedDiscrepancy();
+        UUID actor = UUID.randomUUID();
+        String admin = "Bearer fictional-admin";
+        String key = "resolution-key-001";
+        when(batchAdmins.requireAdmin("fictional-admin")).thenReturn(actor);
+        when(batchAdmins.requireAdmin("fictional-client"))
+                .thenThrow(new ma.cartati.reconciliation.security.CompensationSecurityConfiguration.Forbidden());
+        mvc.perform(resolution(id, key, "Checked")).andExpect(status().isUnauthorized());
+        mvc.perform(resolution(id, key, "Checked").header("Authorization","Bearer fictional-client"))
+                .andExpect(status().isForbidden());
+        mvc.perform(resolution(id, key, "  ").header("Authorization", admin)).andExpect(status().isBadRequest());
+        mvc.perform(resolution(id, "short", "Checked").header("Authorization", admin)).andExpect(status().isBadRequest());
+        mvc.perform(resolution(UUID.randomUUID(), key, "Checked").header("Authorization", admin))
+                .andExpect(status().isNotFound());
+        for (int attempt = 0; attempt < 2; attempt++) {
+            mvc.perform(resolution(id, key, "Checked").header("Authorization", admin))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("RESOLVED"))
+                    .andExpect(jsonPath("$.comment").doesNotExist()).andExpect(jsonPath("$.actorId").doesNotExist());
+        }
+        mvc.perform(resolution(id, key, "Changed").header("Authorization", admin)).andExpect(status().isConflict());
+        mvc.perform(resolution(id, key + "-2", "Checked").header("Authorization", admin)).andExpect(status().isConflict());
+        UUID other = detectedDiscrepancy();
+        mvc.perform(resolution(other, key, "Checked").header("Authorization", admin)).andExpect(status().isConflict());
+        assertThat(discrepancies.findById(other).orElseThrow().getStatus()).isEqualTo(DiscrepancyStatus.DETECTED);
+        assertThat(jdbc.queryForObject("SELECT actor_id FROM discrepancy_resolutions WHERE discrepancy_id = ?",
+                UUID.class, id)).isEqualTo(actor);
+        assertThatThrownBy(() -> jdbc.update("DELETE FROM discrepancy_resolutions WHERE discrepancy_id = ?", id))
+                .isInstanceOf(DataAccessException.class);
+        assertThatThrownBy(() -> jdbc.update("UPDATE reconciliation_discrepancies SET status='DETECTED' WHERE id=?", id))
+                .isInstanceOf(DataAccessException.class);
+    }
+
+    @Test
+    void resolutionRollsBackAndConcurrentReplaysWriteOnlyOneProof() throws Exception {
+        var id = detectedDiscrepancy();
+        var admin = UUID.randomUUID();
+        String key = "concurrent-resolution-01";
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            discrepancyService.resolve(id, admin, key, "Confirmed");
+            tx.setRollbackOnly();
+        });
+        assertThat(discrepancies.findById(id).orElseThrow().getStatus()).isEqualTo(DiscrepancyStatus.DETECTED);
+        assertThat(jdbc.queryForObject("SELECT count(discrepancy_id) FROM discrepancy_resolutions WHERE discrepancy_id=?",
+                Integer.class, id)).isZero();
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            java.util.concurrent.Callable<DiscrepancyStatus> task = () -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return discrepancyService.resolve(id, admin, key, "Confirmed").status();
+            };
+            var first = pool.submit(task);
+            var second = pool.submit(task);
+            assertThat(first.get(20, TimeUnit.SECONDS)).isEqualTo(DiscrepancyStatus.RESOLVED);
+            assertThat(second.get(20, TimeUnit.SECONDS)).isEqualTo(DiscrepancyStatus.RESOLVED);
+        }
+        assertThat(jdbc.queryForObject("SELECT count(discrepancy_id) FROM discrepancy_resolutions WHERE discrepancy_id=?",
+                Integer.class, id)).isOne();
     }
 
     private static CompensationEntry.Input entry(BigDecimal amount) {

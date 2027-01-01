@@ -10,5 +10,7 @@ springdoc:
     - /api/compensation/files
     - /api/reconciliation/batches
     - /api/reconciliation/batches/{id}
+    - /api/reconciliation/batches/{id}/discrepancies
+    - /api/reconciliation/discrepancies/{id}/resolution
     - /api/reconciliation/audit/events
     - /api/reconciliation/audit/events/{id}
