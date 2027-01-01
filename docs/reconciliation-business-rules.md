@@ -19,7 +19,7 @@ est celui de [CompensationImportRequest](../reconciliation-service/src/main/java
 | Source | Entrée et limites |
 |---|---|
 | B | Fichier `VALIDATED` identifié par `fileId` et `businessDate`. Lire toutes les tranches avec `findByFile_FileIdOrderByPositionAsc`. Garder la position de chaque ligne, doublons compris. La validation d’intégrité ne prouve pas la concordance financière. |
-| C | Le contrat prévoit `GET /api/internal/ledger` avec `businessDate`, réservé au service de réconciliation authentifié. Aucun contrôleur correspondant identifié sur cette base de travail. Aucun accès direct à la base Issuer Core. |
+| C | Le contrat prévoit `GET /api/internal/ledger` avec `businessDate`, réservé au service de réconciliation authentifié. Le [raccordement CFL-100](reconciliation-issuer-integration.md) reste fermé en attente des accords de sécurité et de calendrier. Aucun accès direct à la base Issuer Core. |
 | Exécution | Un seul moteur `ReconciliationBatchEngine`. L’orchestrateur fournit `batchId`, `compensationFileId`, `fileId` et `businessDate`. Réutiliser les états et l’audit existants. |
 
 Seules les captures et les remboursements comptabilisés entrent dans le calcul.

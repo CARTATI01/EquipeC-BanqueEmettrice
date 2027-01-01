@@ -2970,6 +2970,29 @@ class IdentityVerificationPostgresTests {
         assertThat(idempotency.replay(request)).isEmpty();
     }
 
+    @Test
+    void reconciliationReadsFinalEntriesOnlyAndKeepsCapturesAfterRefund() {
+        var reader = new ma.cartati.issuer.ledger.repository.ReconciliationLedgerReader(jdbc);
+        UUID source = createStatusAccount(false);
+        UUID capture = ledgerCapture(source);
+        ledgerCredit(source, "partial-refund", LEDGER_TRANSACTION, capture, "1.23");
+        ledgerCredit(source, "deposit-only", null, null, "2.00");
+        var partial = reader.read(NOW, NOW.plusSeconds(1)).stream()
+                .filter(row -> source.equals(row.fundingSourceId())).toList();
+        assertThat(partial).hasSize(2).allSatisfy(row -> {
+            assertThat(row.transactionId()).isEqualTo(LEDGER_TRANSACTION);
+            assertThat(row.transactionStatus().name()).isEqualTo("CAPTUREE");
+        });
+        assertThat(partial).extracting(row -> row.amount()).containsExactlyInAnyOrder(10000L, 123L);
+        ledgerCredit(source, "final-refund", LEDGER_TRANSACTION, capture, "98.77");
+        var full = reader.read(NOW, NOW.plusSeconds(1)).stream()
+                .filter(row -> source.equals(row.fundingSourceId())).toList();
+        assertThat(full).hasSize(3).allSatisfy(row -> assertThat(row.transactionStatus().name()).isEqualTo("REMBOURSEE"));
+        assertThat(full).extracting(row -> row.operationId())
+                .containsExactlyInAnyOrder("capture-fixture", "partial-refund", "final-refund");
+        assertThat(reader.read(NOW.minusSeconds(1), NOW)).noneMatch(row -> source.equals(row.fundingSourceId()));
+    }
+
     private UUID ledgerCapture(UUID id) {
         return new TransactionTemplate(transactionManager).execute(status -> {
             var source = fundingSources.findByIdForUpdate(id).orElseThrow();

@@ -66,6 +66,15 @@ class DelegatedSecurityTests extends IsolatedH2IntegrationTest {
 
     @Autowired
     private MockMvc mvc;
+
+    @org.junit.jupiter.api.Test
+    void internalLedgerIsClosedPendingServiceAuthentication() throws Exception {
+        mvc.perform(get("/api/internal/ledger?businessDate=2026-12-30").header("X-Correlation-ID", "corr"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/internal/ledger?businessDate=2026-12-30").header("X-Correlation-ID", "corr")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer agent"))
+                .andExpect(status().isUnauthorized());
+    }
     @Autowired
     private JdbcTemplate jdbc;
     @Autowired
