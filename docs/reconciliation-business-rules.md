@@ -152,14 +152,38 @@ par le nombre d’anomalies ni compenser des devises différentes.
 | `totalActual` | `capturedActual - refundedActual` |
 | `totalDifference` | `totalActual - totalExpected`, éventuellement négatif. |
 | `difference` d’un écart | `actualAmount - expectedAmount` si les deux montants sont connus et comparables. Laisser absent si un côté manque. |
-| `matchedCount` | Proposition : nombre de paires conformes, une fois par opération. |
-| `discrepancyCount` | Proposition : nombre de constats distincts, y compris ceux résolus ultérieurement. |
+| `matchedCount` | Convention locale CFL-103 : nombre de paires conformes, une fois par opération. |
+| `discrepancyCount` | Convention locale CFL-103 : nombre de constats distincts, y compris ceux résolus ultérieurement. |
 
 Une absence contribue zéro à la somme du côté vide sans fabriquer un montant
 observé sur la ligne. Pour un remboursement, le signe de la différence de
 ligne est inversé dans la variation du net. Conserver les agrégats exacts en
 `BigInteger` comme le validateur existant. Vérifier les bornes int64 avant
 restitution. En cas de dépassement, ne jamais tronquer ni saturer.
+
+### CFL-103 — Génération et consultation
+
+La classification produit un rapport par batch et par devise, enregistré
+avec les constats dans la transaction de l’appelant. La date métier est
+celle du fichier du batch. Les écritures de chaque source sont additionnées
+une seule fois par occurrence, indépendamment du nombre de motifs.
+Exemple fictif : B déclare deux fois 1 123 centimes et C une fois 1 000.
+Le rapport indique 2 246 attendus, 1 000 constatés et une différence de
+−1 246. Les motifs DUPLICATE et AMOUNT_MISMATCH donnent deux constats.
+
+Le contrat interne exige des compteurs, sans spécifier le cumul des motifs.
+Le brouillon externe au commit `148e3ac` ne tranche pas ce point.
+Localement, chaque motif compte une fois dans la devise B ou, en l’absence
+de ligne B, dans la devise C. Une différence de devise ne compte donc pas
+deux fois. Confirmer cette convention avec B. La résolution administrative
+ne réécrit pas le rapport historique.
+
+`GET /api/reconciliation/batches/{id}/report` exige un ADMIN actif. Le
+contrat prévoit un objet unique. Le service renvoie 200 pour un rapport
+représentable, 404 sans rapport (y compris deux sources vides), 409 en
+présence de plusieurs devises ou si un montant dépasse int64. Il ne
+choisit aucune devise par défaut. Cette lecture ne déclenche aucun calcul.
+Le lancement via l’orchestrateur reste à raccorder dans CFL-104.
 
 ## 5. Idempotence et reprise
 

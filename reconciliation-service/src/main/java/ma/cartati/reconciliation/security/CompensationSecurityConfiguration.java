@@ -8,6 +8,7 @@ import ma.cartati.reconciliation.audit.controller.ReconciliationAuditController;
 import ma.cartati.reconciliation.compensation.controller.CompensationImportController;
 import ma.cartati.reconciliation.integration.client.BatchAdminUserService;
 import ma.cartati.reconciliation.discrepancy.controller.DiscrepancyController;
+import ma.cartati.reconciliation.report.controller.ReconciliationReportController;
 import ma.cartati.reconciliation.reconciliation.controller.ReconciliationBatchController;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Configuration;
@@ -45,6 +46,7 @@ public class CompensationSecurityConfiguration implements WebMvcConfigurer {
                         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
                         request.setAttribute(AUDIT_BEARER, bearer(request));
                     } else if (ReconciliationBatchController.class.isAssignableFrom(method.getBeanType())
+                            || ReconciliationReportController.class.isAssignableFrom(method.getBeanType())
                             || DiscrepancyController.class.isAssignableFrom(method.getBeanType())) {
                         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
                         var token = bearer(request);

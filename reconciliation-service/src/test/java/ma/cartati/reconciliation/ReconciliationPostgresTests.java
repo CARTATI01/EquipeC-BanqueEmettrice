@@ -620,6 +620,67 @@ class ReconciliationPostgresTests {
                 .andExpect(jsonPath("$[0].fundingSourceId").doesNotExist());
     }
 
+    @Test
+    void reportIsAdminOnlyAndPublishedAtomicallyWithClassification() throws Exception {
+        var batch = runningBatch(List.of(entry(new BigDecimal("11.23")), entry(new BigDecimal("11.23"))));
+        var id = batch.getId();
+        String path = "/api/reconciliation/batches/{id}/report";
+        String admin = "Bearer fictional-admin";
+        when(batchAdmins.requireAdmin("fictional-admin")).thenReturn(UUID.randomUUID());
+        when(batchAdmins.requireAdmin("fictional-agent"))
+                .thenThrow(new ma.cartati.reconciliation.security.CompensationSecurityConfiguration.Forbidden());
+        mvc.perform(get(path, id)).andExpect(status().isUnauthorized());
+        mvc.perform(get(path, id).header("Authorization", "Bearer fictional-agent")).andExpect(status().isForbidden());
+        mvc.perform(get(path, "invalid").header("Authorization", admin)).andExpect(status().isBadRequest());
+        mvc.perform(get(path, id).header("Authorization", admin)).andExpect(status().isNotFound());
+        var actual = List.of(new LedgerSnapshot("S1", "OP-B", "TX-A", CompensationEntryType.CAPTURE,
+                LedgerSnapshot.Direction.DEBIT, LedgerSnapshot.TransactionStatus.CAPTUREE, BigDecimal.TEN, "MAD", NOW));
+        var tx = new TransactionTemplate(transactions);
+        tx.executeWithoutResult(status -> {
+            classification.classify(id, DAY, actual, NOW);
+            assertThat(reports.findByBatch_IdAndCurrency(id, "MAD")).isPresent();
+            status.setRollbackOnly();
+        });
+        assertThat(reports.findByBatch_IdAndCurrency(id, "MAD")).isEmpty();
+        tx.executeWithoutResult(status -> classification.classify(id, DAY, actual, NOW));
+        mvc.perform(get(path, id).header("Authorization", admin))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.batchId").value(id.toString()))
+                .andExpect(jsonPath("$.currency").value("MAD"))
+                .andExpect(jsonPath("$.matchedCount").value(0))
+                .andExpect(jsonPath("$.discrepancyCount").value(2))
+                .andExpect(jsonPath("$.capturedExpected").value(2246))
+                .andExpect(jsonPath("$.capturedActual").value(1000))
+                .andExpect(jsonPath("$.refundedExpected").value(0))
+                .andExpect(jsonPath("$.refundedActual").value(0))
+                .andExpect(jsonPath("$.totalExpected").value(2246))
+                .andExpect(jsonPath("$.totalActual").value(1000))
+                .andExpect(jsonPath("$.totalDifference").value(-1246));
+    }
+
+    @Test
+    void reportNeverInventsCurrencyCombinesCurrenciesOrTruncatesTotals() throws Exception {
+        String path = "/api/reconciliation/batches/{id}/report";
+        String admin = "Bearer fictional-admin";
+        when(batchAdmins.requireAdmin("fictional-admin")).thenReturn(UUID.randomUUID());
+        var tx = new TransactionTemplate(transactions);
+        var empty = runningBatch(List.of());
+        tx.executeWithoutResult(status -> classification.classify(empty.getId(), DAY, List.of(), NOW));
+        mvc.perform(get(path, empty.getId()).header("Authorization", admin)).andExpect(status().isNotFound());
+        var mixed = runningBatch(List.of(entry(BigDecimal.ONE)));
+        var actual = new LedgerSnapshot("S1", "OP-B", "TX-A", CompensationEntryType.CAPTURE,
+                LedgerSnapshot.Direction.DEBIT, LedgerSnapshot.TransactionStatus.CAPTUREE, BigDecimal.ONE, "EUR", NOW);
+        tx.executeWithoutResult(status -> classification.classify(mixed.getId(), DAY, List.of(actual), NOW));
+        assertThat(reports.findByBatch_IdAndCurrency(mixed.getId(), "EUR").orElseThrow().getTotalActual())
+                .isEqualByComparingTo("1");
+        assertThat(reports.findByBatch_IdAndCurrency(mixed.getId(), "MAD").orElseThrow().getDiscrepancyCount()).isOne();
+        mvc.perform(get(path, mixed.getId()).header("Authorization", admin)).andExpect(status().isConflict());
+        var large = runningBatch();
+        reports.saveAndFlush(new ReconciliationReport(large, "MAD", new BigDecimal("92233720368547758.08"),
+                BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, 0, 1, NOW));
+        mvc.perform(get(path, large.getId()).header("Authorization", admin)).andExpect(status().isConflict());
+    }
+
     private UUID detectedDiscrepancy() {
         var batch = runningBatch(List.of(entry(BigDecimal.ONE)));
         return new TransactionTemplate(transactions).execute(tx ->

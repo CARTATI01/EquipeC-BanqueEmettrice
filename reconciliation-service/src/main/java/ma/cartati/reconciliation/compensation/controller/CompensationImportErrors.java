@@ -10,6 +10,8 @@ import ma.cartati.reconciliation.reconciliation.controller.ReconciliationBatchCo
 import ma.cartati.reconciliation.reconciliation.service.BatchRejected;
 import ma.cartati.reconciliation.discrepancy.controller.DiscrepancyController;
 import ma.cartati.reconciliation.discrepancy.service.DiscrepancyService;
+import ma.cartati.reconciliation.report.controller.ReconciliationReportController;
+import ma.cartati.reconciliation.report.service.ReportService;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -20,8 +22,18 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
 @RestControllerAdvice(assignableTypes = {CompensationImportController.class, ReconciliationBatchController.class,
-        ReconciliationAuditController.class, DiscrepancyController.class})
+        ReconciliationAuditController.class, DiscrepancyController.class, ReconciliationReportController.class})
 public class CompensationImportErrors {
+    @ExceptionHandler(ReportService.Missing.class)
+    ResponseEntity<Error> reportMissing() {
+        return error(HttpStatus.NOT_FOUND, "REPORT_NOT_FOUND", "Rapport introuvable");
+    }
+
+    @ExceptionHandler(ReportService.Conflict.class)
+    ResponseEntity<Error> reportConflict() {
+        return error(HttpStatus.CONFLICT, "REPORT_CONFLICT", "Plusieurs devises ou montant hors limites");
+    }
+
     @ExceptionHandler(DiscrepancyService.Missing.class)
     ResponseEntity<Error> discrepancyMissing() {
         return error(HttpStatus.NOT_FOUND, "DISCREPANCY_NOT_FOUND", "Écart introuvable");

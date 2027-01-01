@@ -54,7 +54,8 @@ de relier un résultat à une ligne d’un autre fichier.
   afin que le cumul puisse dépasser int64. Les valeurs monétaires Java
   sont des `BigDecimal` en unités, converties en centimes sans arrondi.
   Les écritures individuelles restent limitées à int64 en centimes.
-  Une future projection API devra vérifier les limites du contrat.
+  La projection CFL-103 vérifie les limites int64 de chaque montant,
+  y compris la différence des nets.
 
 La [migration V10](../reconciliation-service/src/main/resources/db/postgresql/V10__protect_reconciliation_results.sql)
 accorde initialement SELECT et INSERT à `reconciliation_app`. PostgreSQL
@@ -95,9 +96,10 @@ peut pas relire le commentaire. L’API d’audit CFL-94 conserve son contrat
 limité aux fichiers et aux batchs. Les preuves restent internes.
 
 Les repositories exposent la lecture par UUID, les résultats et écarts
-paginés par batch et le rapport par batch et devise. Le futur moteur devra
-enregistrer résultats, écarts et rapports dans une même transaction.
-La persistance ne déclenche ni rapprochement ni calcul des agrégats bruts.
+paginés par batch et le rapport par batch et devise. Depuis CFL-103,
+`ReconciliationClassification` persiste résultats, écarts et rapports
+dans une même transaction. Les règles de consultation sont décrites dans
+les [règles métier](reconciliation-business-rules.md).
 
 ## Vérifications
 

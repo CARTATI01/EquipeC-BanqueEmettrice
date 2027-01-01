@@ -8,6 +8,7 @@ import java.util.UUID;
 import ma.cartati.reconciliation.reconciliation.entity.LedgerSnapshot;
 import ma.cartati.reconciliation.reconciliation.enums.ReconciliationBatchStatus;
 import ma.cartati.reconciliation.reconciliation.repository.ReconciliationBatchRepository;
+import ma.cartati.reconciliation.report.service.ReportGenerator;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -25,7 +26,7 @@ public class ReconciliationClassification {
         this.entities = entities;
     }
 
-    // The caller owns the transaction so the future report can be committed with the observations.
+    // The caller commits reports and observations together.
     @Transactional(propagation = Propagation.MANDATORY)
     public ReconciliationMatcher.Comparison classify(UUID batchId, LocalDate ledgerDay,
                                                        List<LedgerSnapshot> completeLedger, Instant recordedAt) {
@@ -36,6 +37,7 @@ public class ReconciliationClassification {
         var comparison = matcher.compare(batch, ledgerDay, completeLedger, recordedAt);
         comparison.results().forEach(entities::persist);
         comparison.discrepancies().forEach(entities::persist);
+        ReportGenerator.generate(batch, comparison, recordedAt).forEach(entities::persist);
         return comparison;
     }
 }
