@@ -1,0 +1,6 @@
+package ma.cartati.reconciliation.discrepancy.enums;
+
+public enum DiscrepancyType {
+    MISSING_IN_ISSUER, MISSING_IN_CLEARING, AMOUNT_MISMATCH, DUPLICATE,
+    STATUS_MISMATCH, CURRENCY_MISMATCH, OPERATION_TYPE_MISMATCH, TRANSACTION_MISMATCH
+}

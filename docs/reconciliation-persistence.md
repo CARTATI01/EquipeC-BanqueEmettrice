@@ -1,0 +1,87 @@
+# CFL-99 — Persistance des résultats de rapprochement
+
+Le modèle validé pour CFL-99 prolonge les
+[fondations](reconciliation-foundations.md) et les [règles CFL-98](reconciliation-business-rules.md).
+Elle concerne uniquement la base `reconciliation`.
+
+## Modèle de données
+
+```mermaid
+classDiagram
+    CompensationFile "1" <-- "*" ReconciliationBatch
+    CompensationFile "1" <-- "*" CompensationEntry
+    ReconciliationBatch "1" <-- "*" ReconciliationResult
+    CompensationEntry "0..1" <-- "*" ReconciliationResult
+    ReconciliationResult "1" <-- "*" Discrepancy
+    ReconciliationBatch "1" <-- "*" ReconciliationReport
+```
+
+| Objet | Contenu et contraintes |
+|---|---|
+| ReconciliationResult | Une occurrence du batch, avec au moins une source. La ligne B est liée par son UUID et doit appartenir au fichier du batch. Pour C, conserver les données nécessaires à la comparaison sans relation JPA avec Issuer Core. Une paire conforme exige les deux côtés. |
+| Discrepancy | Un motif par résultat et par type d’écart. Plusieurs motifs peuvent expliquer une même divergence. Conserver le constat initial et l’instant UTC. Reprendre les huit codes et quatre états du contrat interne. La résolution administrative reste hors périmètre. |
+| ReconciliationReport | Une ligne par batch et devise. Conserver les quatre montants bruts et les deux compteurs. Calculer les nets et la différence à partir des bruts pour éviter des valeurs contradictoires. Les modalités de restitution multidevise restent à valider. |
+
+Une même ligne B ne peut figurer deux fois dans le même batch. Deux lignes
+B de même `operationId` restent distinctes grâce à leurs UUID. Une nouvelle
+exécution peut réutiliser ces lignes sans modifier les résultats précédents.
+L’absence d’un côté ne doit jamais être représentée par un montant nul fictif.
+
+**Identité côté C.** Le contrat `ReconciliationLedgerEntry` ne fournit pas
+d’UUID d’écriture. Le journal garantit l’unicité par source, type et opération,
+mais `fundingSourceId` est facultatif dans le contrat. Le modèle refuse
+donc un instantané C sans cette référence. La clé d’unicité est
+`(batch_id, funding_source_id, entry_type, operation_id)`.
+Confirmer cette exigence lors du raccordement à Issuer Core.
+
+## Persistance et droits
+
+La [migration V9](../reconciliation-service/src/main/resources/db/migration/V9__store_reconciliation_results.sql)
+ajoute les trois tables et deux contraintes uniques sur les couples
+`(id, file_pk)` existants. Les clés étrangères composites empêchent
+de relier un résultat à une ligne d’un autre fichier.
+
+- `reconciliation_results` conserve le lien vers B et un `LedgerSnapshot`
+  embarqué pour C. Les références C sont externes. Une ligne C absente
+  laisse toutes les colonnes de l’instantané à NULL. Le moteur fournit
+  le classement. Une paire déclarée conforme doit coïncider sur les deux
+  identifiants, le montant, le type et la devise.
+- `reconciliation_discrepancies` accepte plusieurs motifs distincts par
+  résultat en écart. La clé étrangère sur le couple résultat et indicateur
+  de conformité interdit un constat sur une paire conforme. L’opération,
+  la transaction et les montants sont consultables via le résultat.
+- `reconciliation_reports` conserve les bruts en centimes `NUMERIC(38,0)`
+  afin que le cumul puisse dépasser int64. Les valeurs monétaires Java
+  sont des `BigDecimal` en unités, converties en centimes sans arrondi.
+  Les écritures individuelles restent limitées à int64 en centimes.
+  Une future projection API devra vérifier les limites du contrat.
+
+La [migration V10](../reconciliation-service/src/main/resources/db/postgresql/V10__protect_reconciliation_results.sql)
+accorde uniquement SELECT et INSERT à `reconciliation_app`. PostgreSQL
+contrôle également les paires conformes lors de l’insertion. Seul le statut
+initial `DETECTED` peut être enregistré à ce stade. Une évolution dédiée
+devra encadrer les transitions administratives et leur audit.
+
+Les repositories exposent la lecture par UUID, les résultats et écarts
+paginés par batch et le rapport par batch et devise. Le futur moteur devra
+enregistrer résultats, écarts et rapports dans une même transaction.
+La persistance ne déclenche ni rapprochement ni calcul des agrégats bruts.
+
+## Vérifications
+
+Depuis la racine du dépôt, avec Docker actif, exécuter dans PowerShell
+
+```powershell
+mvn -B -pl reconciliation-service "-Dapi.version=1.44" "-Dreconciliation.postgres.tests=true" test
+```
+
+- Persister puis relire une paire, une ligne B seule et une écriture C seule.
+- Rejeter une ligne d’un autre fichier, un résultat sans source et les
+  doublons techniques. Conserver les doublons métier provenant du fichier.
+- Vérifier l’exactitude des centimes, les nets négatifs et les limites
+  numériques sans arrondi.
+- Tester les contraintes PostgreSQL avec le rôle applicatif, y compris le
+  rejet des modifications et suppressions des constats historiques.
+- Vérifier qu’une transaction annulée ne publie aucun résultat partiel.
+- Démarrer Hibernate en validation après les migrations Flyway et rejouer
+  les tests de non-régression du microservice.

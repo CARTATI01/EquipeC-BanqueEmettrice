@@ -27,6 +27,15 @@ import ma.cartati.reconciliation.compensation.enums.CompensationEntryType;
 import ma.cartati.reconciliation.compensation.repository.CompensationEntryRepository;
 import ma.cartati.reconciliation.compensation.repository.CompensationFileRepository;
 import ma.cartati.reconciliation.reconciliation.entity.ReconciliationBatch;
+import ma.cartati.reconciliation.reconciliation.entity.LedgerSnapshot;
+import ma.cartati.reconciliation.reconciliation.entity.ReconciliationResult;
+import ma.cartati.reconciliation.reconciliation.repository.ReconciliationResultRepository;
+import ma.cartati.reconciliation.discrepancy.entity.Discrepancy;
+import ma.cartati.reconciliation.discrepancy.enums.DiscrepancyStatus;
+import ma.cartati.reconciliation.discrepancy.enums.DiscrepancyType;
+import ma.cartati.reconciliation.discrepancy.repository.DiscrepancyRepository;
+import ma.cartati.reconciliation.report.entity.ReconciliationReport;
+import ma.cartati.reconciliation.report.repository.ReconciliationReportRepository;
 import ma.cartati.reconciliation.reconciliation.enums.ReconciliationBatchStatus;
 import ma.cartati.reconciliation.reconciliation.repository.ReconciliationBatchRepository;
 import org.junit.jupiter.api.AfterAll;
@@ -67,6 +76,9 @@ class ReconciliationPostgresTests {
     @Autowired CompensationFileRepository files;
     @Autowired CompensationEntryRepository entries;
     @Autowired ReconciliationBatchRepository batches;
+    @Autowired ReconciliationResultRepository results;
+    @Autowired DiscrepancyRepository discrepancies;
+    @Autowired ReconciliationReportRepository reports;
     @Autowired JdbcTemplate jdbc;
     @Autowired PlatformTransactionManager transactions;
     @Autowired MockMvc mvc;
@@ -460,6 +472,96 @@ class ReconciliationPostgresTests {
                 """, UUID.randomUUID(), file.getId())).isInstanceOf(DataAccessException.class);
         assertThatThrownBy(() -> jdbc.update("DELETE FROM compensation_entries WHERE file_pk = ?", file.getId()))
                 .isInstanceOf(DataAccessException.class);
+    }
+
+    private ReconciliationBatch runningBatch() {
+        var file = files.save(new CompensationFile(UUID.randomUUID().toString(), DAY,
+                List.of(entry(BigDecimal.ONE), entry(BigDecimal.ONE)), NOW));
+        var tx = new TransactionTemplate(transactions);
+        tx.executeWithoutResult(status -> files.findByFileId(file.getFileId()).orElseThrow().validate());
+        var batch = batches.save(new ReconciliationBatch(file, NOW));
+        tx.executeWithoutResult(status -> batches.findById(batch.getId()).orElseThrow().start(NOW));
+        return batch;
+    }
+
+    @Test
+    void resultsPreserveOccurrencesAndEnforceUniquenessPerBatch() {
+        var batch = runningBatch();
+        var rows = batch.getFile().getEntries();
+        var capture = new LedgerSnapshot("S1", "OP-B", "TX-A", CompensationEntryType.CAPTURE,
+                LedgerSnapshot.Direction.DEBIT, LedgerSnapshot.TransactionStatus.REMBOURSEE, BigDecimal.ONE, "MAD", NOW);
+        var refund = new LedgerSnapshot("S1", "RF1", "TX-A", CompensationEntryType.REFUND,
+                LedgerSnapshot.Direction.CREDIT, LedgerSnapshot.TransactionStatus.REMBOURSEE, BigDecimal.ONE, "MAD", NOW);
+        var pair = results.saveAndFlush(new ReconciliationResult(batch, rows.getFirst(), capture, true, NOW));
+        var onlyB = results.saveAndFlush(new ReconciliationResult(batch, rows.getLast(), null, false, NOW));
+        var onlyC = results.saveAndFlush(new ReconciliationResult(batch, null, refund, false, NOW));
+        discrepancies.saveAndFlush(new Discrepancy(onlyB, DiscrepancyType.DUPLICATE, NOW));
+        discrepancies.saveAndFlush(new Discrepancy(onlyC, DiscrepancyType.MISSING_IN_CLEARING, NOW));
+        assertThat(results.findByBatch_IdOrderByIdAsc(batch.getId(), PageRequest.of(0, 10)).getContent()).hasSize(3);
+        assertThat(results.findById(pair.getId()).orElseThrow().getLedger().getAmount()).isEqualByComparingTo("1.00");
+        assertThat(results.findById(onlyB.getId()).orElseThrow().getLedger()).isNull();
+        assertThat(results.findById(onlyC.getId()).orElseThrow().getEntry()).isNull();
+        assertThat(discrepancies.findByResult_Batch_IdOrderByIdAsc(batch.getId(), PageRequest.of(0, 10)).getContent())
+                .hasSize(2).extracting(Discrepancy::getStatus).containsOnly(DiscrepancyStatus.DETECTED);
+        assertThatThrownBy(() -> results.saveAndFlush(new ReconciliationResult(batch, rows.getFirst(), null, false, NOW)))
+                .isInstanceOf(DataAccessException.class);
+        assertThatThrownBy(() -> results.saveAndFlush(new ReconciliationResult(batch, null, refund, false, NOW)))
+                .isInstanceOf(DataAccessException.class);
+        assertThatThrownBy(() -> discrepancies.saveAndFlush(new Discrepancy(onlyB, DiscrepancyType.DUPLICATE, NOW)))
+                .isInstanceOf(DataAccessException.class);
+        assertThatThrownBy(() -> jdbc.update("""
+                INSERT INTO reconciliation_discrepancies(id,result_id,type,status,detected_at)
+                VALUES (?,?,'DUPLICATE','DETECTED',CURRENT_TIMESTAMP)
+                """, UUID.randomUUID(), pair.getId())).isInstanceOf(DataAccessException.class);
+    }
+
+    @Test
+    void databaseRejectsCrossFileLinksAndFalseMatches() {
+        var batch = runningBatch();
+        var file = batch.getFile();
+        var other = runningBatch().getFile();
+        assertThatThrownBy(() -> jdbc.update("""
+                INSERT INTO reconciliation_results(id,batch_id,file_pk,entry_id,matched,recorded_at)
+                VALUES (?,?,?,?,FALSE,CURRENT_TIMESTAMP)
+                """, UUID.randomUUID(), batch.getId(), file.getId(), other.getEntries().getFirst().getId()))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update("""
+                INSERT INTO reconciliation_results(id,batch_id,file_pk,entry_id,matched,recorded_at,
+                    funding_source_id,operation_id,transaction_id,entry_type,direction,transaction_status,
+                    amount_cents,currency,ledger_created_at)
+                VALUES (?,?,?,?,TRUE,CURRENT_TIMESTAMP,'S1','OP-B','TX-A','CAPTURE','DEBIT','CAPTUREE',
+                        101,'MAD',CURRENT_TIMESTAMP)
+                """, UUID.randomUUID(), batch.getId(), file.getId(), file.getEntries().getFirst().getId()))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void reportKeepsExactLargeTotalsAndRollsBackWithResults() {
+        var batch = runningBatch();
+        var large = new BigDecimal("92233720368547758.08");
+        var row = batch.getFile().getEntries().getFirst();
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            var result = results.saveAndFlush(new ReconciliationResult(batch, row, null, false, NOW));
+            discrepancies.saveAndFlush(new Discrepancy(result, DiscrepancyType.MISSING_IN_ISSUER, NOW));
+            reports.saveAndFlush(new ReconciliationReport(batch, "MAD", large, BigDecimal.ZERO,
+                    BigDecimal.ZERO, BigDecimal.ZERO, 0, 1, NOW));
+            tx.setRollbackOnly();
+        });
+        assertThat(results.findByBatch_IdOrderByIdAsc(batch.getId(), PageRequest.of(0, 10))).isEmpty();
+        assertThat(reports.findByBatch_IdAndCurrency(batch.getId(), "MAD")).isEmpty();
+        for (String currency : List.of("MAD", "EUR")) {
+            reports.saveAndFlush(new ReconciliationReport(batch, currency, large, BigDecimal.ZERO,
+                    BigDecimal.ZERO, BigDecimal.ONE, 0, 1, NOW));
+        }
+        var stored = reports.findByBatch_IdAndCurrency(batch.getId(), "MAD").orElseThrow();
+        assertThat(stored.getCapturedExpected()).isEqualByComparingTo(large);
+        assertThat(stored.getTotalDifference()).isEqualByComparingTo("-92233720368547759.08");
+        assertThatThrownBy(() -> reports.saveAndFlush(new ReconciliationReport(batch, "MAD", large,
+                BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ONE, 0, 1, NOW))).isInstanceOf(DataAccessException.class);
+        for (String table : List.of("reconciliation_results", "reconciliation_discrepancies", "reconciliation_reports")) {
+            assertThat(jdbc.queryForObject("SELECT has_table_privilege(current_user, ?, 'UPDATE, DELETE, TRUNCATE')",
+                    Boolean.class, table)).isFalse();
+        }
     }
 
     private static CompensationEntry.Input entry(BigDecimal amount) {

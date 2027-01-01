@@ -54,6 +54,7 @@ public class CompensationEntry {
     }
 
     public UUID getId() { return id; }
+    public CompensationFile getFile() { return file; }
     public int getPosition() { return position; }
     public String getOperationId() { return operationId; }
     public String getTransactionId() { return transactionId; }
