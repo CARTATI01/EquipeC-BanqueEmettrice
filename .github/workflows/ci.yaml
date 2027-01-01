@@ -22,9 +22,30 @@ jobs:
     name: Maven CI
     uses: CARTATI01/Template-contract/.github/workflows/maven-ci.yml@main
 
+  reconciliation-tests:
+    name: Réconciliation - parcours et intégration PostgreSQL
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Vérifier Docker
+        run: docker info --format '{{.ServerVersion}}'
+      - name: Tester la réconciliation avec Testcontainers
+        run: >-
+          mvn -B -pl reconciliation-service -Dapi.version=1.44
+          -Dreconciliation.postgres.tests=true -DfailIfNoTests=true test
+      - name: Vérifier les suites et les scénarios obligatoires
+        run: python3 scripts/check-reconciliation-tests.py
+
   docker:
     name: Docker - ${{ matrix.service }}
-    needs: maven
+    needs: [maven, reconciliation-tests]
     strategy:
       fail-fast: false
       matrix:
@@ -38,13 +59,13 @@ jobs:
 
   build-and-test:
     name: Build and Test
-    needs: [maven, docker]
+    needs: [maven, reconciliation-tests, docker]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Validation globale
         run: |
-          if [ "${{ needs.maven.result }}" != "success" ] || [ "${{ needs.docker.result }}" != "success" ]; then
+          if [ "${{ needs.maven.result }}" != "success" ] || [ "${{ needs.reconciliation-tests.result }}" != "success" ] || [ "${{ needs.docker.result }}" != "success" ]; then
             echo "Pipeline en echec"
             exit 1
           fi

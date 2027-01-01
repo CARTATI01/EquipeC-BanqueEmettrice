@@ -426,6 +426,96 @@ class ReconciliationPostgresTests {
     }
 
     @Test
+    void lateReportFailureRollsBackClassificationAndAllowsCleanRetry() {
+        var batch = runningBatch(List.of(entry(BigDecimal.ONE)));
+        var id = batch.getId();
+        var tx = new TransactionTemplate(transactions);
+        assertThatThrownBy(() -> tx.executeWithoutResult(status -> {
+            classification.classify(id, DAY, List.of(), NOW);
+            assertThat(reports.findByBatch_IdAndCurrency(id, "MAD")).isPresent();
+            // Force a genuine unique-key violation after all three tables have been flushed.
+            reports.saveAndFlush(new ReconciliationReport(batch, "MAD", BigDecimal.ONE, BigDecimal.ZERO,
+                    BigDecimal.ZERO, BigDecimal.ZERO, 0, 1, NOW));
+        })).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        var page = PageRequest.of(0, 10);
+        assertThat(results.findByBatch_IdOrderByIdAsc(id, page)).isEmpty();
+        assertThat(discrepancies.findByResult_Batch_IdOrderByIdAsc(id, page)).isEmpty();
+        assertThat(reports.findByBatch_IdAndCurrency(id, "MAD")).isEmpty();
+        tx.executeWithoutResult(status -> classification.classify(id, DAY, List.of(), NOW));
+        assertThat(results.findByBatch_IdOrderByIdAsc(id, page).getContent()).hasSize(1);
+        assertThat(discrepancies.findByResult_Batch_IdOrderByIdAsc(id, page).getContent()).hasSize(1);
+        assertThat(reports.findByBatch_IdAndCurrency(id, "MAD").orElseThrow().getTotalDifference())
+                .isEqualByComparingTo("-1.00");
+    }
+
+    @Test
+    void signedFileToResolvedDiscrepancyPreservesReportAndReplay() throws Exception {
+        authorizeSwitch();
+        UUID actor = UUID.randomUUID();
+        when(batchAdmins.requireAdmin("fictional-admin")).thenReturn(actor);
+        String admin = "Bearer fictional-admin";
+        String fileId = "cfl105-day-1";
+        String fileKey = "cfl105-import-key";
+        String batchKey = "cfl105-batch-key";
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        var request = new CompensationImportRequest(fileId, DAY, List.of(
+                new CompensationImportRequest.Entry("C1", "T1", 10000L, "MAD", CompensationEntryType.CAPTURE),
+                new CompensationImportRequest.Entry("R1", "T1", 2500L, "MAD", CompensationEntryType.REFUND),
+                new CompensationImportRequest.Entry("R2", "T1", 7500L, "MAD", CompensationEntryType.REFUND)));
+        String body = payload(fileId, mapper.writeValueAsString(request.entries()));
+        mvc.perform(importRequest(body, fileKey)).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("RECEIVED"));
+        mvc.perform(batchRequest(fileId, batchKey)).andExpect(status().isConflict());
+        verifyNoInteractions(issuerLedger);
+        var totals = new CompensationIntegrityDecoder.Totals(java.math.BigInteger.valueOf(10000),
+                java.math.BigInteger.valueOf(10000));
+        when(integrityDecoder.decode(any(byte[].class))).thenReturn(
+                IntegrityFixtures.evidence(request, 3, Map.of("MAD", totals)));
+        assertThat(integrity.validate(fileId, new byte[0])).isEqualTo(CompensationFileStatus.VALIDATED);
+        when(issuerLedger.read(eq(DAY), anyString(), isNull())).thenReturn(List.of(
+                new LedgerSnapshot("S1", "R1", "T1", CompensationEntryType.REFUND, LedgerSnapshot.Direction.CREDIT,
+                        LedgerSnapshot.TransactionStatus.CAPTUREE, new BigDecimal("25"), "MAD", NOW),
+                new LedgerSnapshot("S1", "C1", "T1", CompensationEntryType.CAPTURE, LedgerSnapshot.Direction.DEBIT,
+                        LedgerSnapshot.TransactionStatus.CAPTUREE, new BigDecimal("100"), "MAD", NOW)));
+        var launched = mvc.perform(batchRequest(fileId, batchKey)).andExpect(status().isAccepted()).andReturn();
+        UUID batch = UUID.fromString(mapper.readTree(launched.getResponse().getContentAsByteArray()).get("batchId").asText());
+        awaitBatch(batch, ReconciliationBatchStatus.COMPLETED);
+        String path = "/api/reconciliation/batches/" + batch;
+        var findings = mvc.perform(get(path + "/discrepancies").header("Authorization", admin))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].type").value("MISSING_IN_ISSUER"))
+                .andExpect(jsonPath("$[0].operationId").value("R2"))
+                .andExpect(jsonPath("$[0].expectedAmount").value(7500))
+                .andExpect(jsonPath("$[0].actualAmount").doesNotExist())
+                .andExpect(jsonPath("$[0].difference").doesNotExist()).andReturn();
+        UUID id = UUID.fromString(mapper.readTree(findings.getResponse().getContentAsByteArray()).get(0).get("id").asText());
+        var report = mvc.perform(get(path + "/report").header("Authorization", admin))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.matchedCount").value(2))
+                .andExpect(jsonPath("$.discrepancyCount").value(1))
+                .andExpect(jsonPath("$.totalExpected").value(0))
+                .andExpect(jsonPath("$.totalActual").value(7500))
+                .andExpect(jsonPath("$.totalDifference").value(7500))
+                .andReturn().getResponse().getContentAsString();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            mvc.perform(resolution(id, "cfl105-resolution-key", "External correction checked")
+                            .header("Authorization", admin))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("RESOLVED"));
+        }
+        mvc.perform(importRequest(body, fileKey)).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("RECEIVED"));
+        mvc.perform(batchRequest(fileId, batchKey)).andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.batchId").value(batch.toString()))
+                .andExpect(jsonPath("$.status").value("COMPLETED"));
+        mvc.perform(get(path + "/discrepancies").header("Authorization", admin))
+                .andExpect(jsonPath("$[0].status").value("RESOLVED"));
+        mvc.perform(get(path + "/report").header("Authorization", admin))
+                .andExpect(status().isOk()).andExpect(content().string(report));
+        verify(issuerLedger, times(1)).read(DAY, batch.toString(), null);
+        assertThat(jdbc.queryForObject("SELECT count(discrepancy_id) FROM discrepancy_resolutions WHERE discrepancy_id=?",
+                Integer.class, id)).isOne();
+    }
+
+    @Test
     void manualBatchPublishesAllObservationsBeforeCompletionAndReplaysWithoutReadingAgain() throws Exception {
         when(batchAdmins.requireAdmin("fictional-admin")).thenReturn(UUID.randomUUID());
         String fileId = "batch-real-classification";
